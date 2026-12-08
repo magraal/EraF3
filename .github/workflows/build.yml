@@ -21,15 +21,11 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Setup Gradle
-        uses: gradle/gradle-build-action@v3
-
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
-
-      - name: Install NDK
-        run: |
-          sdkmanager "ndk;26.1.10909125" "platforms;android-33" "build-tools;33.0.0" 2>&1 | tail -20 || true
+        with:
+          api-level: 33
+          build-tools: 33.0.0
 
       - name: Build Debug APK
         working-directory: graal_era_android
