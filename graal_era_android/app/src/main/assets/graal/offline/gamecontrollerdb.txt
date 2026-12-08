@@ -1,0 +1,106 @@
+# Quattro GameController DB
+# Format: GUID,name,semantic:rawslot,...,platform:X
+#
+# GUID field:
+#   - Hex GUID: exact match (pure-C++ platforms, future use)
+#   - Lowercase name substring: matched against joystick name (Unity and fallback)
+#   - Empty: platform-default fallback (loaded last, wins over everything)
+#
+# Platforms: android  ios  unity  all
+#
+# SDL raw slot encoding:
+#   bN       = digital button index N (0-based)
+#   aN       = analog axis index N (0-based)
+#   +aN      = positive half-axis (trigger in [0,+1])
+#   -aN      = negated axis
+#
+# Unity axis mapping: "Axis N" (1-based) → a(N-1)   e.g. Axis 1 → a0
+# Unity button: "ButtonN" (0-based) → bN
+#
+# TControllerInput axis mapping (pure-C++ clients, SDL 0-based):
+#   a0=leftX  a1=leftY  a2=rightX  a3=rightY  a4=LT  a5=RT  a6=dpadX  a7=dpadY
+#   (same layout on iOS, Android Track B, and Unity)
+#
+# Button layout (all platforms, 0-based):
+#   b0=A  b1=B  b2=X  b3=Y  b4=LB  b5=RB  b6=Select  b7=Start  b8=L3  b9=R3
+#
+# Source: SteamControllerInput weapon (Unity) + iOS GCController bridge (Track B)
+# Add overrides to gamecontrollerdb_user.txt in the user data folder.
+
+# ─────────────────────────────────────────────────────────────────
+# UNITY platform entries (GUID = lowercase name substring to match)
+# ─────────────────────────────────────────────────────────────────
+
+# Steam Deck ("steam virtual gamepad")
+steam virtual gamepad,Steam Deck Controller,leftx:a0,lefty:a1,rightx:a3,righty:a4,dpup:-a7,dpdown:+a7,dpleft:-a6,dpright:+a6,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a2,righttrigger:+a5,leftstick:b9,rightstick:b10,start:b7,back:b6,platform:unity
+
+# iOS GCExtendedGamepad via Unity ("[extended" substring)
+[extended,iOS GCExtendedGamepad (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:b4,dpdown:b6,dpleft:b7,dpright:b5,a:+a14,b:+a13,x:+a15,y:+a12,leftshoulder:b8,rightshoulder:b9,lefttrigger:+a10,righttrigger:+a11,leftstick:+a17,rightstick:+a18,start:b0,back:+a16,platform:unity
+
+# PlayStation / DualShock / DualSense / Microsoft Gamepad
+playstation,PlayStation Controller (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a7,dpdown:+a7,dpleft:-a6,dpright:+a6,a:b1,b:b2,x:b0,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,leftstick:b10,start:b9,back:b8,platform:unity
+dualshock,DualShock Controller (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a7,dpdown:+a7,dpleft:-a6,dpright:+a6,a:b1,b:b2,x:b0,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,leftstick:b10,start:b9,back:b8,platform:unity
+dualsense,DualSense Controller (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a7,dpdown:+a7,dpleft:-a6,dpright:+a6,a:b1,b:b2,x:b0,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,leftstick:b10,start:b9,back:b8,platform:unity
+microsoft gamepad,Microsoft Gamepad (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a7,dpdown:+a7,dpleft:-a6,dpright:+a6,a:b1,b:b2,x:b0,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,leftstick:b10,start:b9,back:b8,platform:unity
+
+# Mobile standard: wireless controller touchpad / consumer control / nintendo switch / xbox wireless controller
+wireless controller touchpad,Wireless Controller Touchpad (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a5,dpdown:+a5,dpleft:-a4,dpright:+a4,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a6,righttrigger:+a7,leftstick:b8,rightstick:b9,start:b10,platform:unity
+consumer control,Consumer Control (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a5,dpdown:+a5,dpleft:-a4,dpright:+a4,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a6,righttrigger:+a7,leftstick:b8,rightstick:b9,start:b10,platform:unity
+nintendo switch,Nintendo Switch Controller (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a5,dpdown:+a5,dpleft:-a4,dpright:+a4,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a6,righttrigger:+a7,leftstick:b8,rightstick:b9,start:b10,platform:unity
+xbox wireless controller,Xbox Wireless Controller (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a5,dpdown:+a5,dpleft:-a4,dpright:+a4,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a6,righttrigger:+a7,leftstick:b8,rightstick:b9,start:b10,platform:unity
+
+# GameSir / Backbone (different trigger axes from the mobile standard group)
+gamesir,GameSir Controller (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a5,dpdown:+a5,dpleft:-a4,dpright:+a4,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a12,righttrigger:+a11,leftstick:b8,rightstick:b9,start:b10,platform:unity
+backbone,Backbone Controller (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a5,dpdown:+a5,dpleft:-a4,dpright:+a4,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a12,righttrigger:+a11,leftstick:b8,rightstick:b9,start:b10,platform:unity
+
+# USB Gamepad (limited, sticks only)
+usb gamepad,USB Gamepad (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:unity
+
+# Default Unity fallback (empty GUID — matches any unrecognised controller)
+,Default Gamepad (Unity),leftx:a0,lefty:a1,rightx:a3,righty:a4,dpup:+a6,dpdown:-a6,dpleft:-a5,dpright:+a5,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a8,righttrigger:+a9,leftstick:b8,rightstick:b9,start:b7,back:b6,platform:unity
+
+# ─────────────────────────────────────────────────────────────────
+# ALL platform entries: copies of the UNITY entries above for the native
+# desktop clients (Linux / Windows / macOS), whose platform name is "all".
+# Without them the desktop database is empty and no pad is recognised.
+# Kept above the iOS and Android sections so that, on those platforms,
+# their own entries are still searched first (the lookup runs bottom-up).
+# ─────────────────────────────────────────────────────────────────
+steam virtual gamepad,Steam Controller,leftx:a0,lefty:a1,rightx:a3,righty:a4,dpup:-a7,dpdown:+a7,dpleft:-a6,dpright:+a6,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a2,righttrigger:+a5,leftstick:b9,rightstick:b10,start:b7,back:b6,platform:all
+[extended,iOS GCExtendedGamepad (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:b4,dpdown:b6,dpleft:b7,dpright:b5,a:+a14,b:+a13,x:+a15,y:+a12,leftshoulder:b8,rightshoulder:b9,lefttrigger:+a10,righttrigger:+a11,leftstick:+a17,rightstick:+a18,start:b0,back:+a16,platform:all
+playstation,PlayStation Controller (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a7,dpdown:+a7,dpleft:-a6,dpright:+a6,a:b1,b:b2,x:b0,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,leftstick:b10,start:b9,back:b8,platform:all
+dualshock,DualShock Controller (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a7,dpdown:+a7,dpleft:-a6,dpright:+a6,a:b1,b:b2,x:b0,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,leftstick:b10,start:b9,back:b8,platform:all
+dualsense,DualSense Controller (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a7,dpdown:+a7,dpleft:-a6,dpright:+a6,a:b1,b:b2,x:b0,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,leftstick:b10,start:b9,back:b8,platform:all
+microsoft gamepad,Microsoft Gamepad (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a7,dpdown:+a7,dpleft:-a6,dpright:+a6,a:b1,b:b2,x:b0,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,leftstick:b10,start:b9,back:b8,platform:all
+wireless controller touchpad,Wireless Controller Touchpad (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a5,dpdown:+a5,dpleft:-a4,dpright:+a4,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a6,righttrigger:+a7,leftstick:b8,rightstick:b9,start:b10,platform:all
+consumer control,Consumer Control (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a5,dpdown:+a5,dpleft:-a4,dpright:+a4,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a6,righttrigger:+a7,leftstick:b8,rightstick:b9,start:b10,platform:all
+nintendo switch,Nintendo Switch Controller (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a5,dpdown:+a5,dpleft:-a4,dpright:+a4,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a6,righttrigger:+a7,leftstick:b8,rightstick:b9,start:b10,platform:all
+xbox wireless controller,Xbox Wireless Controller (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a5,dpdown:+a5,dpleft:-a4,dpright:+a4,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a6,righttrigger:+a7,leftstick:b8,rightstick:b9,start:b10,platform:all
+gamesir,GameSir Controller (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a5,dpdown:+a5,dpleft:-a4,dpright:+a4,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a12,righttrigger:+a11,leftstick:b8,rightstick:b9,start:b10,platform:all
+backbone,Backbone Controller (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:-a5,dpdown:+a5,dpleft:-a4,dpright:+a4,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a12,righttrigger:+a11,leftstick:b8,rightstick:b9,start:b10,platform:all
+usb gamepad,USB Gamepad (Unity),leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:all
+,Default Gamepad (Unity),leftx:a0,lefty:a1,rightx:a3,righty:a4,dpup:+a6,dpdown:-a6,dpleft:-a5,dpright:+a5,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a8,righttrigger:+a9,leftstick:b8,rightstick:b9,start:b7,back:b6,platform:all
+# ─────────────────────────────────────────────────────────────────
+# iOS platform entries (pure Track B C++ via GCController bridge)
+# SDL 0-based: a0=leftX a1=leftY a2=rightX a3=rightY a4=LT a5=RT
+# ─────────────────────────────────────────────────────────────────
+
+# iOS GCExtendedGamepad (matched by vendor name substring from GCController.vendorName)
+gcextendedgamepad,iOS GCExtendedGamepad,leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:+a7,dpdown:-a7,dpleft:-a6,dpright:+a6,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a4,righttrigger:+a5,leftstick:b8,rightstick:b9,start:b7,back:b6,platform:ios
+
+# Default iOS fallback
+,Default iOS Gamepad,leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:+a7,dpdown:-a7,dpleft:-a6,dpright:+a6,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a4,righttrigger:+a5,leftstick:b8,rightstick:b9,start:b7,back:b6,platform:ios
+
+# ─────────────────────────────────────────────────────────────────
+# Android platform entries (pure Track B C++ via JNI)
+# SDL 0-based: a0=leftX a1=leftY a2=rightX a3=rightY a4=LT a5=RT
+# ─────────────────────────────────────────────────────────────────
+
+# Steam Controller via Bluetooth (Android sees it as "Steam Ctrl (BT) XXXXXX")
+steam ctrl,Steam Controller,leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:+a7,dpdown:-a7,dpleft:-a6,dpright:+a6,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a4,righttrigger:+a5,leftstick:b8,rightstick:b9,start:b7,back:b6,platform:android
+
+# Sony DualShock 4 / DualSense via Bluetooth (Android sees these as "Wireless Controller" — no Sony auth)
+wireless controller,Sony Wireless Controller,leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:+a7,dpdown:-a7,dpleft:-a6,dpright:+a6,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:a4,righttrigger:a5,leftstick:b8,rightstick:b9,start:b7,back:b6,platform:android
+
+# Default Android fallback
+,Default Android Gamepad,leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:+a7,dpdown:-a7,dpleft:-a6,dpright:+a6,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:+a4,righttrigger:+a5,leftstick:b8,rightstick:b9,start:b7,back:b6,platform:android
