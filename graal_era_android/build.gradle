@@ -1,4 +1,6 @@
-// Top-level build file
-plugins {
-    id 'com.android.application' version '8.1.0' apply false
+buildscript {
+    ext.kotlin_version = '1.9.10'
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.1.1'
+    }
 }

@@ -22,26 +22,15 @@ jobs:
           distribution: 'temurin'
 
       - name: Setup Android SDK
-        run: |
-          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
-          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> $GITHUB_ENV
-          echo "PATH=$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH" >> $GITHUB_ENV
-          ls $ANDROID_HOME/
-          ls $ANDROID_HOME/platforms/ 2>/dev/null || echo "No platforms"
-          ls $ANDROID_HOME/build-tools/ 2>/dev/null || echo "No build-tools"
-
-      - name: Install Android SDK components
-        run: |
-          export ANDROID_HOME=$ANDROID_HOME
-          export PATH=$ANDROID_HOME/cmdline-tools/latest/bin:$PATH
-          yes | sdkmanager --licenses 2>&1 | tail -3 || true
-          sdkmanager "platforms;android-33" "build-tools;33.0.0" 2>&1 | tail -10 || true
+        uses: android-actions/setup-android@v3
+        with:
+          api-level: 33
+          build-tools: 33.0.0
 
       - name: Build Debug APK
         working-directory: graal_era_android
         run: |
-          export ANDROID_HOME=$ANDROID_HOME
-          gradle assembleDebug --stacktrace --no-daemon 2>&1 | tail -30
+          ./gradlew assembleDebug --stacktrace --no-daemon
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
