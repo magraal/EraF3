@@ -21,11 +21,6 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Setup SDK
-        run: |
-          yes | sdkmanager --licenses
-          sdkmanager "build-tools;33.0.0" "platforms;android-33"
-
       - name: Build Debug APK
         working-directory: graal_era_android
         run: |
