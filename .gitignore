@@ -1,0 +1,11 @@
+# Large binary assets that can be downloaded separately
+winlator/
+uploads/Graalonline Era.zip
+uploads/extracted/
+
+# .polydev
+.polydev/
+
+# Git garbage
+*.tmp
+*.tmp_obj_*
