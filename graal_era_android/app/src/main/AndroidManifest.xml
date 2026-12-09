@@ -6,7 +6,7 @@
 
     <uses-sdk
         android:minSdkVersion="21"
-        android:targetSdkVersion="33" />
+        android:targetSdkVersion="34" />
 
     <!-- Required permissions for emulator -->
     <uses-permission android:name="android.permission.INTERNET" />
