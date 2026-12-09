@@ -48,10 +48,10 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     statusText.setText("Graal Era Running");
                 });
-            } catch (Exception e) {
-                Log.e("MainActivity", "Emulator init failed", e);
+            } catch (Throwable t) {
+                Log.e("MainActivity", "Emulator init failed", t);
                 runOnUiThread(() -> {
-                    statusText.setText("Error: " + e.getMessage());
+                    statusText.setText("Error: " + t.getMessage());
                 });
             }
         }).start();
