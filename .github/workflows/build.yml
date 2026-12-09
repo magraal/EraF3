@@ -21,10 +21,13 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup SDK
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK platform
         run: |
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34"
+          sdkmanager --install "platforms;android-33" "build-tools;33.0.2"
+          yes | sdkmanager --licenses || true
 
       - name: Build Debug APK
         working-directory: graal_era_android

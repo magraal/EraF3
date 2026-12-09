@@ -1,4 +1,4 @@
-name: Build Android 
+name: Build Android APK
 
 on:
   push:
@@ -21,9 +21,14 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup SDK
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK platform
         run: |
-          
+          sdkmanager --install "platforms;android-33" "build-tools;33.0.2"
+          yes | sdkmanager --licenses || true
+
       - name: Build Debug APK
         working-directory: graal_era_android
         run: |
