@@ -33,7 +33,7 @@
         android:largeHeap="true">
 
         <activity
-            android:name="com.winlator.MainActivity"
+            android:name="com.winlator.graalera.MainActivity"
             android:exported="true"
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
             <intent-filter>

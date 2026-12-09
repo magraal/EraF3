@@ -3,7 +3,7 @@ plugins {
 }
 
 android {
-    namespace 'com.winlator'
+    namespace 'com.winlator.graalera'
     compileSdk 34
 
     defaultConfig {
