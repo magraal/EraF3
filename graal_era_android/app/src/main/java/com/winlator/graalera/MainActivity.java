@@ -10,16 +10,10 @@ import android.widget.FrameLayout;
 import android.widget.TextView;
 
 public class MainActivity extends Activity {
-    private boolean librariesLoaded = false;
-    
     static {
-        try {
-            System.loadLibrary("winlator");
-            System.loadLibrary("main_hook");
-            System.loadLibrary("hook_impl");
-        } catch (UnsatisfiedLinkError e) {
-            Log.e("MainActivity", "Failed to load native libraries", e);
-        }
+        System.loadLibrary("winlator");
+        System.loadLibrary("main_hook");
+        System.loadLibrary("hook_impl");
     }
 
     @Override
@@ -51,7 +45,6 @@ public class MainActivity extends Activity {
                 // Initialize Winlator - this will load the game EXE and start emulation
                 // The native library should handle game loading and rendering
                 initializeEmulator();
-                librariesLoaded = true;
                 runOnUiThread(() -> {
                     statusText.setText("Graal Era Running");
                 });
