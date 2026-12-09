@@ -14,6 +14,8 @@ public class MainActivity extends Activity {
         System.loadLibrary("winlator");
         System.loadLibrary("main_hook");
         System.loadLibrary("hook_impl");
+        // Built from src/main/cpp by CMake; provides initializeEmulator().
+        System.loadLibrary("graalera");
     }
 
     @Override

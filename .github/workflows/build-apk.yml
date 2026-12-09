@@ -22,11 +22,11 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install Android SDK platform 34 and build tools
+      - name: Install Android SDK platform 34, build tools, NDK and CMake
         run: |
           set -e
           sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;25.2.9519653" "cmake;3.22.1"
 
       - name: Make gradlew executable
         run: cd graal_era_android && chmod +x ./gradlew

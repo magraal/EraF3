@@ -5,18 +5,40 @@ plugins {
 android {
     namespace 'com.winlator.graalera'
     compileSdk 34
+    ndkVersion '25.2.9519653'
 
     defaultConfig {
         applicationId "com.winlator.graalera"
         minSdk 21
         targetSdk 34
-        versionCode 1
-        versionName "1.0"
+        versionCode 2
+        versionName "1.1"
+
+        // Our JNI bridge (libgraalera.so) is built for arm64-v8a, matching
+        // the prebuilt Winlator libraries in jniLibs.
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+
+        externalNativeBuild {
+            cmake {
+                arguments "-DANDROID_STL=c++_shared"
+            }
+        }
     }
 
     sourceSets {
         main {
+            // Prebuilt Winlator libraries (libwinlator.so, libmain_hook.so,
+            // libhook_impl.so) shipped as binaries.
             jniLibs.srcDirs = ['src/main/jniLibs']
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path file('src/main/cpp/CMakeLists.txt')
+            version '3.22.1'
         }
     }
 
