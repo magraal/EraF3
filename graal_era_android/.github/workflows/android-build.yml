@@ -1,0 +1,50 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: actions/setup-android@v3
+        with:
+          api-level: 33
+          enable-preview: false
+
+      - name: Cache Gradle wrapper
+        uses: actions/cache@v3
+        with:
+          path: |
+            **/gradlew
+            **/.gradle/cache
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/gradle.properties', '**/gradle/**/*.gradle') }}
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x ./graal_era_android/gradlew
+
+      - name: Build Debug APK
+        working-directory: graal_era_android
+        run: |
+          ./gradlew assembleDebug --no-daemon --no-build-cache 2>&1
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: graal_era_android/app/build/outputs/apk/debug/*.apk
