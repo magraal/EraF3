@@ -33,7 +33,6 @@ jobs:
           "$SDKMANAGER" --install "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Build Debug APK
-        working-directory: graal_era_android
         run: |
           chmod +x ./gradlew
           ./gradlew assembleDebug --no-daemon --no-build-cache
@@ -42,4 +41,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: app-debug-apk
-          path: graal_era_android/app/build/outputs/apk/debug/*.apk
+          path: app/build/outputs/apk/debug/*.apk
