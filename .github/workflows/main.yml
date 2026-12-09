@@ -23,9 +23,7 @@ jobs:
 
       - name: Setup SDK
         run: |
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34"
-
+          
       - name: Build Debug APK
         working-directory: graal_era_android
         run: |
