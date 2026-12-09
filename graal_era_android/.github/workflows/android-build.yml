@@ -36,10 +36,9 @@ jobs:
           key: ${{ runner.os }}-gradle-${{ hashFiles('**/gradle.properties', '**/gradle/**/*.gradle') }}
 
       - name: Grant execute permission for gradlew
-        run: chmod +x ./graal_era_android/gradlew
+        run: chmod +x ./gradlew
 
       - name: Build Debug APK
-        working-directory: graal_era_android
         run: |
           ./gradlew assembleDebug --no-daemon --no-build-cache 2>&1
 
@@ -47,4 +46,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: app-debug-apk
-          path: graal_era_android/app/build/outputs/apk/debug/*.apk
+          path: app/build/outputs/apk/debug/*.apk
