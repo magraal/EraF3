@@ -88,6 +88,10 @@ public final class TarExtractor {
                             remaining -= n;
                         }
                     }
+                    // Set executable bit for files in bin/ or lib/ directories.
+                    if (name.contains("/bin/") || name.endsWith(".so")) {
+                        out.setExecutable(true, false);
+                    }
                     totalFiles++;
                     if (listener != null && totalFiles % 500 == 0) {
                         listener.onProgress("Extracted " + totalFiles + " files...");

@@ -75,6 +75,9 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        // Keep the screen awake during extraction and gameplay.
+        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
         FrameLayout container = new FrameLayout(this);
         container.setLayoutParams(new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -235,20 +238,28 @@ public class MainActivity extends Activity {
         }
         log("Found " + GAME_EXE_NAME + ": " + exe.getAbsolutePath());
 
-        // 1) Runtime extraction (rootfs + DXVK).
-        File rootfsDir = prepareRootfs();
+        // Wrap entire pipeline in try/catch to log full stack trace.
+        try {
+            // 1) Runtime extraction (rootfs + DXVK).
+            File rootfsDir = prepareRootfs();
 
-        // 2) Prepare Box64 runtime (jniLibs).
-        File box64 = prepareBox64FromJniLibs();
+            // 2) Prepare Box64 runtime (jniLibs).
+            File box64 = prepareBox64FromJniLibs();
 
-        // 3) Initialize WINEPREFIX and install DXVK.
-        File winePrefix = prepareWinePrefix(rootfsDir, box64);
+            // 3) Initialize WINEPREFIX and install DXVK.
+            File winePrefix = prepareWinePrefix(rootfsDir, box64);
 
-        // 4) Start the X11 display server on DISPLAY=:0.
-        startXServer(rootfsDir, box64);
+            // 4) Start the X11 display server on DISPLAY=:0.
+            startXServer(rootfsDir, box64);
 
-        // 5) Launch the game.
-        launchGame(box64, rootfsDir, winePrefix, exe);
+            // 5) Launch the game.
+            launchGame(box64, rootfsDir, winePrefix, exe);
+        } catch (Throwable t) {
+            Log.e("MainActivity", "Runtime error", t);
+            String stackTrace = Log.getStackTraceString(t);
+            showError("Runtime error:\n" + t.getMessage() + "\n\n" + stackTrace);
+            log("Stack trace:\n" + stackTrace);
+        }
     }
 
     private File prepareRootfs() throws IOException {
@@ -261,13 +272,44 @@ public class MainActivity extends Activity {
         }
 
         log("Extracting rootfs (Wine + X11)...");
+
+        // Verify asset exists and log its size.
         if (!assetExists(ROOTFS_ASSET)) {
             throw new IOException("Missing asset " + ROOTFS_ASSET
                     + " (the CI workflow converts rootfs.tzst -> rootfs.tar.gz)");
         }
+        try {
+            java.nio.channels.Channels.newChannel(
+                    getAssets().open(ROOTFS_ASSET))
+                    .map(java.nio.channels.FileChannel.MapMode.READ_ONLY, 0,
+                            getAssets().open(ROOTFS_ASSET).getChannel().size());
+            log("Asset " + ROOTFS_ASSET + " found, size: "
+                    + getAssets().open(ROOTFS_ASSET).getChannel().size() + " bytes");
+        } catch (Exception e) {
+            log("Asset info: " + ROOTFS_ASSET + " exists, size check skipped");
+        }
+
         TarExtractor.extract(getAssets(), ROOTFS_ASSET, rootfsDir, this::log);
+        log("Rootfs extraction complete. Setting executable bits on binaries...");
+
+        // Set executable on all binaries in bin/ and lib/.
+        setExecutableRecursive(rootfsDir);
+
         log("rootfs extracted to " + rootfsDir.getAbsolutePath());
         return rootfsDir;
+    }
+
+    private void setExecutableRecursive(File dir) {
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (f.isDirectory()) {
+                setExecutableRecursive(f);
+            } else if (f.getName().endsWith(".so")
+                    || f.getAbsolutePath().contains("/bin/")) {
+                f.setExecutable(true, false);
+            }
+        }
     }
 
     private File prepareWinePrefix(File rootfsDir, File box64) throws Exception {
