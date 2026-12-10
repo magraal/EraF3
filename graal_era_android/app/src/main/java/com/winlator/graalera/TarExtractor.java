@@ -34,6 +34,7 @@ public final class TarExtractor {
         GZIPInputStream gz = new GZIPInputStream(raw);
         byte[] header = new byte[BLOCK];
         int totalFiles = 0;
+        long totalBytes = 0;
 
         try {
             while (true) {
@@ -89,12 +90,17 @@ public final class TarExtractor {
                         }
                     }
                     // Set executable bit for files in bin/ or lib/ directories.
-                    if (name.contains("/bin/") || name.endsWith(".so")) {
+                    if (name.endsWith(".so")
+                            || name.contains("/bin/")
+                            || name.contains("/lib/")) {
                         out.setExecutable(true, false);
                     }
                     totalFiles++;
-                    if (listener != null && totalFiles % 500 == 0) {
-                        listener.onProgress("Extracted " + totalFiles + " files...");
+                    totalBytes += size;
+                    if (listener != null && totalFiles % 200 == 0) {
+                        double mb = totalBytes / (1024.0 * 1024.0);
+                        listener.onProgress("Extracting... " + totalFiles + " files, "
+                                + String.format("%.1f", mb) + " MB");
                     }
                     skipPadding(gz, size);
                     continue;
@@ -108,7 +114,9 @@ public final class TarExtractor {
         }
 
         if (listener != null) {
-            listener.onProgress("Done. Extracted " + totalFiles + " files.");
+            double mb = totalBytes / (1024.0 * 1024.0);
+            listener.onProgress("Done. Extracted " + totalFiles + " files ("
+                    + String.format("%.1f", mb) + " MB total).");
         }
     }
 

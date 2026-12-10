@@ -289,11 +289,23 @@ public class MainActivity extends Activity {
             log("Asset info: " + ROOTFS_ASSET + " exists, size check skipped");
         }
 
-        TarExtractor.extract(getAssets(), ROOTFS_ASSET, rootfsDir, this::log);
+        try {
+            TarExtractor.extract(getAssets(), ROOTFS_ASSET, rootfsDir, this::log);
+        } catch (Throwable t) {
+            String stackTrace = android.util.Log.getStackTraceString(t);
+            log("Rootfs extraction failed:\n" + stackTrace);
+            throw new IOException("Failed to extract " + ROOTFS_ASSET + ": " + t.getMessage(), t);
+        }
         log("Rootfs extraction complete. Setting executable bits on binaries...");
 
         // Set executable on all binaries in bin/ and lib/.
         setExecutableRecursive(rootfsDir);
+
+        // Restore chmod 755 on extracted binaries in bin/ and lib/ directories.
+        chmodDirectory(new File(rootfsDir, "bin"), "755");
+        chmodDirectory(new File(rootfsDir, "lib"), "755");
+        chmodDirectory(new File(rootfsDir, "usr/bin"), "755");
+        chmodDirectory(new File(rootfsDir, "usr/lib"), "755");
 
         log("rootfs extracted to " + rootfsDir.getAbsolutePath());
         return rootfsDir;
@@ -306,9 +318,24 @@ public class MainActivity extends Activity {
             if (f.isDirectory()) {
                 setExecutableRecursive(f);
             } else if (f.getName().endsWith(".so")
-                    || f.getAbsolutePath().contains("/bin/")) {
+                    || f.getAbsolutePath().contains("/bin/")
+                    || f.getAbsolutePath().contains("/lib/")) {
                 f.setExecutable(true, false);
             }
+        }
+    }
+
+    private void chmodDirectory(File dir, String mode) {
+        if (!dir.exists()) {
+            return;
+        }
+        try {
+            Process chmod = new ProcessBuilder("chmod", "-R", mode,
+                    dir.getAbsolutePath()).start();
+            chmod.waitFor();
+            log("chmod " + mode + " " + dir.getAbsolutePath());
+        } catch (IOException | InterruptedException e) {
+            log("chmod " + dir.getAbsolutePath() + " failed: " + e.getMessage());
         }
     }
 
@@ -359,7 +386,13 @@ public class MainActivity extends Activity {
         }
 
         log("Extracting DXVK...");
-        TarExtractor.extract(getAssets(), DXVK_ASSET, dxvkDir, this::log);
+        try {
+            TarExtractor.extract(getAssets(), DXVK_ASSET, dxvkDir, this::log);
+        } catch (Throwable t) {
+            String stackTrace = android.util.Log.getStackTraceString(t);
+            log("DXVK extraction failed:\n" + stackTrace);
+            throw new IOException("Failed to extract " + DXVK_ASSET + ": " + t.getMessage(), t);
+        }
 
         // Find the DXVK DLLs (they live in the archive's x64/x32 dirs).
         File x64 = findFile(dxvkDir, "d3d11.dll", true);

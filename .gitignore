@@ -10,3 +10,8 @@ uploads/extracted/
 # Git garbage
 *.tmp
 *.tmp_obj_*
+
+# Build artifacts (do not commit to Git)
+*.apk
+.gradle/
+build/
