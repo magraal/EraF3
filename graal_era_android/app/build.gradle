@@ -37,6 +37,12 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Keep large runtime archives uncompressed for immediate extraction.
+            aaptOptions {
+                noCompress "tar.gz", "tar.xz", "tzst"
+            }
+        }
         release {
             minifyEnabled false
         }
