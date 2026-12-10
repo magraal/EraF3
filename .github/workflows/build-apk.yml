@@ -80,6 +80,12 @@ jobs:
             rm "$tzst"
             echo "  OK: $gz ($(ls -lh "$gz" | awk '{print $5}'))"
           done
+          # MainActivity expects dxvk.tar.gz (no version suffix).
+          DXVK_GZ="$ASSETS_DIR/dxwrapper/dxvk.tar.gz"
+          if [ -f "$ASSETS_DIR/dxwrapper/dxvk-2.4.1.tar.gz" ]; then
+            mv "$ASSETS_DIR/dxwrapper/dxvk-2.4.1.tar.gz" "$DXVK_GZ"
+            echo "Renamed dxvk-2.4.1.tar.gz -> dxvk.tar.gz"
+          fi
 
       - name: Strictly verify converted runtime archives are non-empty
         run: |
