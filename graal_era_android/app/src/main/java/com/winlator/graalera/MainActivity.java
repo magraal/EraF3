@@ -14,7 +14,6 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.DocumentsContract;
-import android.provider.DocumentFile;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.Gravity;
@@ -421,14 +420,11 @@ public class MainActivity extends Activity {
             String docId = DocumentsContract.getDocumentId(uri);
             if (docId != null) {
                 // docId often looks like "root:..." or "primary:..."
-                // Try to resolve via DocumentFile
-                android.provider.DocumentFile docFile =
-                        android.provider.DocumentFile.fromSingleUri(this, uri);
-                if (docFile != null && docFile.getName() != null) {
-                    // Try to copy to a stable location
-                    String copied = copyUriToStableFile(uri, docFile.getName());
-                    if (copied != null) return copied;
-                }
+                // Extract the filename from the docId for copying
+                String[] parts = docId.split(":");
+                String docName = parts.length > 1 ? parts[parts.length - 1] : docId;
+                String copied = copyUriToStableFile(uri, docName);
+                if (copied != null) return copied;
             }
         }
 
