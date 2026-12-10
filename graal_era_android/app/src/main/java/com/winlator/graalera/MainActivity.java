@@ -278,16 +278,6 @@ public class MainActivity extends Activity {
             throw new IOException("Missing asset " + ROOTFS_ASSET
                     + " (the CI workflow converts rootfs.tzst -> rootfs.tar.gz)");
         }
-        try {
-            java.nio.channels.Channels.newChannel(
-                    getAssets().open(ROOTFS_ASSET))
-                    .map(java.nio.channels.FileChannel.MapMode.READ_ONLY, 0,
-                            getAssets().open(ROOTFS_ASSET).getChannel().size());
-            log("Asset " + ROOTFS_ASSET + " found, size: "
-                    + getAssets().open(ROOTFS_ASSET).getChannel().size() + " bytes");
-        } catch (Exception e) {
-            log("Asset info: " + ROOTFS_ASSET + " exists, size check skipped");
-        }
 
         try {
             TarExtractor.extract(getAssets(), ROOTFS_ASSET, rootfsDir, this::log);
