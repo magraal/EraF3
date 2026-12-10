@@ -38,6 +38,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.text.SimpleDateFormat;
@@ -636,51 +637,6 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Fallback for folders where direct File API access throws EACCES:
-     * uses DocumentFile.fromTreeUri to list the folder contents.
-     */
-    private File findEraExeInFolderViaDocumentFile(Uri folderUri) {
-        try {
-            android.provider.DocumentFile folder =
-                    android.provider.DocumentFile.fromTreeUri(this, folderUri);
-            if (folder == null || !folder.isDirectory()) return null;
-            android.provider.DocumentFile[] files = folder.listFiles();
-            if (files != null) {
-                for (android.provider.DocumentFile f : files) {
-                    if (f.isFile() && GAME_EXE_NAME.equalsIgnoreCase(f.getName())) {
-                        // Return a File pointing to the resolved real path if possible.
-                        String real = uriToRealPath(f.getUri());
-                        if (real != null) {
-                            File file = new File(real);
-                            if (file.exists() && file.isFile()) return file;
-                        }
-                        // Otherwise return null; caller will handle copy fallback.
-                        return null;
-                    }
-                    if (f.isDirectory()) {
-                        android.provider.DocumentFile[] children = f.listFiles();
-                        if (children != null) {
-                            for (android.provider.DocumentFile child : children) {
-                                if (child.isFile()
-                                        && GAME_EXE_NAME.equalsIgnoreCase(child.getName())) {
-                                    String real = uriToRealPath(child.getUri());
-                                    if (real != null) {
-                                        File file = new File(real);
-                                        if (file.exists() && file.isFile()) return file;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (Exception e) {
-            log("DocumentFile folder scan failed: " + e.getMessage());
-        }
-        return null;
-    }
-
-    /**
      * Handle an ACTION_OPEN_DOCUMENT_TREE result: persist the permission,
      * resolve to a real path, locate Era.exe inside it, and store both the
      * game dir and the exe path.
@@ -707,10 +663,6 @@ public class MainActivity extends Activity {
             return;
         }
         File exe = findEraExeInGameDir(folder);
-        if (exe == null) {
-            // File API failed (likely EACCES); try DocumentFile.fromTreeUri fallback.
-            exe = findEraExeInFolderViaDocumentFile(uri);
-        }
         if (exe == null) {
             log(GAME_EXE_NAME + " not found in picked folder: " + real);
             showError(GAME_EXE_NAME + " not found in:\n" + real
