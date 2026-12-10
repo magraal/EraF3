@@ -513,14 +513,25 @@ public class MainActivity extends Activity {
 
             // Dynamically discover wineboot inside rootfs (up to 5 levels deep).
             File wineboot = findWineBinary(rootfsDir, "wineboot", MAX_SEARCH_DEPTH);
+            // Fallback: if wineboot is not a standalone binary, try running it via "wine wineboot".
+            File wineBinForWineboot = null;
             if (wineboot == null) {
-                throw new IOException("wineboot not found in rootfs: "
-                        + rootfsDir.getAbsolutePath()
-                        + "\nRootfs directory tree (top " + MAX_TREE_DEPTH + " levels):\n"
-                        + printDirectoryTree(rootfsDir, MAX_TREE_DEPTH));
+                log("wineboot not found as standalone binary; will try 'wine wineboot' instead.");
+                wineBinForWineboot = findWineBinary(rootfsDir, "wine", MAX_SEARCH_DEPTH);
+                if (wineBinForWineboot == null) {
+                    throw new IOException("wineboot AND wine not found in rootfs: "
+                            + rootfsDir.getAbsolutePath()
+                            + "\nRootfs directory tree (top " + MAX_TREE_DEPTH + " levels):\n"
+                            + printDirectoryTree(rootfsDir, MAX_TREE_DEPTH));
+                }
             }
 
-            log("Using wineboot: " + wineboot.getAbsolutePath());
+            if (wineboot != null) {
+                log("Using wineboot: " + wineboot.getAbsolutePath());
+            } else {
+                log("Using 'wine wineboot' to initialize WINEPREFIX via: "
+                        + wineBinForWineboot.getAbsolutePath());
+            }
 
             if (!winePrefix.exists()) {
                 winePrefix.mkdirs();
@@ -532,13 +543,25 @@ public class MainActivity extends Activity {
             // Determine WINEDLLOVERRIDES based on DXVK availability.
             String winedllOverrides = determineWineDllOverrides();
 
-            runCommand(box64, wineboot, winePrefix,
-                    new String[]{
-                            "HOME=" + getFilesDir().getAbsolutePath(),
-                            "WINEPREFIX=" + winePrefix.getAbsolutePath(),
-                            "DISPLAY=:0",
-                            "LD_LIBRARY_PATH=" + rootfsLib + ":" + rootfsLib64,
-                            "WINEDLLOVERRIDES=" + winedllOverrides});
+            // Run wineboot (standalone) or "wine wineboot" (via wine itself).
+            if (wineboot != null) {
+                runCommand(box64, wineboot, winePrefix,
+                        new String[]{
+                                "HOME=" + getFilesDir().getAbsolutePath(),
+                                "WINEPREFIX=" + winePrefix.getAbsolutePath(),
+                                "DISPLAY=:0",
+                                "LD_LIBRARY_PATH=" + rootfsLib + ":" + rootfsLib64,
+                                "WINEDLLOVERRIDES=" + winedllOverrides});
+            } else {
+                runCommand(box64, wineBinForWineboot, winePrefix,
+                        new String[]{
+                                "HOME=" + getFilesDir().getAbsolutePath(),
+                                "WINEPREFIX=" + winePrefix.getAbsolutePath(),
+                                "DISPLAY=:0",
+                                "LD_LIBRARY_PATH=" + rootfsLib + ":" + rootfsLib64,
+                                "WINEDLLOVERRIDES=" + winedllOverrides,
+                                "wineboot"});
+            }
 
             // Mark initialization complete.
             try {
@@ -935,8 +958,18 @@ public class MainActivity extends Activity {
     }
 
     private void runCommand(File box64, File binary, File cwd, String[] env) throws Exception {
-        ProcessBuilder pb = new ProcessBuilder(box64.getAbsolutePath(),
-                binary.getAbsolutePath());
+        runCommand(box64, binary, cwd, env, new String[0]);
+    }
+
+    private void runCommand(File box64, File binary, File cwd, String[] env,
+                            String[] extraArgs) throws Exception {
+        List<String> cmd = new ArrayList<>();
+        cmd.add(box64.getAbsolutePath());
+        cmd.add(binary.getAbsolutePath());
+        for (String arg : extraArgs) {
+            cmd.add(arg);
+        }
+        ProcessBuilder pb = new ProcessBuilder(cmd);
         if (cwd != null) {
             pb.directory(cwd);
         }
