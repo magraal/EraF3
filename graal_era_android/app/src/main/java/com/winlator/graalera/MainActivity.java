@@ -204,6 +204,15 @@ public class MainActivity extends Activity {
         }
     }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // Re-check the game directory on resume so the user can add Era.exe
+        // to /storage/emulated/0/GraalEra and the app picks it up without
+        // restarting.
+        startGameThread();
+    }
+
     private void startGameThread() {
         new Thread(() -> {
             try {
@@ -551,21 +560,22 @@ public class MainActivity extends Activity {
     }
 
     private File getGameDir() {
-        File sdcardGraalEra = new File(Environment.getExternalStorageDirectory(), GAME_DIR_NAME);
-        File appExternal = getExternalFilesDir(null);
+        // Always use /storage/emulated/0/GraalEra as the game directory.
+        // Never fall back to the app's internal/external files dir for game files.
+        File gameDir = new File(Environment.getExternalStorageDirectory(), GAME_DIR_NAME);
 
-        log("Checking /sdcard/GraalEra: " + sdcardGraalEra.getAbsolutePath()
-                + " exists=" + sdcardGraalEra.exists());
-        log("Checking app external files dir: "
-                + (appExternal != null ? appExternal.getAbsolutePath() : "null"));
+        if (!gameDir.exists()) {
+            boolean created = gameDir.mkdirs();
+            log("Created game directory: " + gameDir.getAbsolutePath()
+                    + " (mkdirs=" + created + ")");
+        }
 
-        if (sdcardGraalEra.exists()) {
-            return sdcardGraalEra;
-        }
-        if (appExternal != null && appExternal.exists()) {
-            return appExternal;
-        }
-        return sdcardGraalEra;
+        File exe = new File(gameDir, GAME_EXE_NAME);
+        log("Game directory: " + gameDir.getAbsolutePath());
+        log(GAME_EXE_NAME + " present: " + exe.exists()
+                + " (" + exe.getAbsolutePath() + ")");
+
+        return gameDir;
     }
 
     private File prepareBox64FromJniLibs() {
