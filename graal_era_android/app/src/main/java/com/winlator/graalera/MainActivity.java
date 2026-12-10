@@ -298,7 +298,7 @@ public class MainActivity extends Activity {
             btnParams.setMargins(0, 12, 0, 0);
             panel.addView(pickFolderBtn, btnParams);
 
-            // Pick Era.exe button (ACTION_OPEN_DOCUMENT, */*)
+            // Pick Era.exe button (ACTION_OPEN_DOCUMENT, all types)
             Button pickExeBtn = new Button(this);
             pickExeBtn.setText("Pick Era.exe");
             pickExeBtn.setOnClickListener(v -> pickEraExe());
@@ -404,7 +404,7 @@ public class MainActivity extends Activity {
 
     /**
      * Launch a file picker so the user can select Era.exe directly.
-     * Uses */* (never .zip filters) so .exe files are not filtered out.
+     * Uses an all-types MIME filter so .exe files are not filtered out.
      */
     private void pickEraExe() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
