@@ -18,6 +18,7 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.core.content.FileProvider;
 
@@ -33,6 +34,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -61,6 +63,7 @@ public class MainActivity extends Activity {
     private static final String GAME_DIR_NAME = "GraalEra";
     private static final String GAME_EXE_NAME = "Era.exe";
     private static final String LAUNCH_LOG_NAME = "launch.log";
+    private static final String SAVE_LOG_FILENAME = "logsEra.txt";
     private static final String RESET_TRIGGER_NAME = "reset_runtime.txt";
 
     // Assets bundled in the APK (plain .tar, produced by CI from committed .tzst).
@@ -74,6 +77,7 @@ public class MainActivity extends Activity {
     private ScrollView logScroll;
     private TextView logText;
     private final StringBuilder logBuilder = new StringBuilder();
+    private final CopyOnWriteArrayList<String> crashLogBuffer = new CopyOnWriteArrayList<>();
     private boolean nativeInitialized = false;
 
     // Log file writer (mirrors every on-screen line to launch.log, flushed immediately).
@@ -131,6 +135,19 @@ public class MainActivity extends Activity {
         } catch (IOException e) {
             Log.e("MainActivity", "Failed to open launch log", e);
         }
+
+        // Install uncaught exception handler to auto-flush crash-safe logs
+        // to /storage/emulated/0/Download/logsEra.txt on any fatal crash.
+        Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
+            String stackTrace = android.util.Log.getStackTraceString(throwable);
+            crashLogBuffer.add("=== UNCAUGHT EXCEPTION on thread " + thread.getName() + " ===");
+            crashLogBuffer.add(stackTrace);
+            logToFile(stackTrace);
+            saveLogsToDownload(false);
+            // Let the system handle the crash after logging.
+            android.os.Process.killProcess(android.os.Process.myPid());
+            System.exit(1);
+        });
 
         log("Graal Era starting...");
 
@@ -199,6 +216,19 @@ public class MainActivity extends Activity {
         shareLogBtn.setText("Share Log");
         shareLogBtn.setOnClickListener(v -> shareLog());
         btnRow.addView(shareLogBtn);
+
+        // ---------------------------------------------------------------------
+        // Save Logs button (top-right corner above SurfaceView)
+        // ---------------------------------------------------------------------
+        Button saveLogsBtn = new Button(this);
+        saveLogsBtn.setText("Save Logs");
+        saveLogsBtn.setOnClickListener(v -> saveLogsToDownload(true));
+        FrameLayout.LayoutParams saveParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        saveParams.gravity = Gravity.TOP | Gravity.END;
+        saveParams.setMargins(0, 8, 12, 0);
+        container.addView(saveLogsBtn, saveParams);
 
         requestStoragePermission();
     }
@@ -978,6 +1008,86 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * Save the complete crash-safe log buffer to /storage/emulated/0/Download/logsEra.txt.
+     * @param showToast if true, show a Toast and on-screen confirmation with path + byte size.
+     * @return true if the file was written successfully.
+     */
+    private boolean saveLogsToDownload(boolean showToast) {
+        // Build the full log content.
+        StringBuilder full = new StringBuilder();
+        full.append("=== Graal Era Crash-Safe Log ===\n");
+        full.append("Saved: ").append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss")
+                .format(new Date())).append("\n");
+        full.append("Total log lines: ").append(crashLogBuffer.size()).append("\n");
+        full.append("----------------------------------------\n");
+        for (String line : crashLogBuffer) {
+            full.append(line).append("\n");
+        }
+        full.append("=== End of Log ===\n");
+
+        byte[] bytes = full.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+        File saveFile = null;
+        // Primary: /storage/emulated/0/Download/logsEra.txt
+        try {
+            File downloadsDir = Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS);
+            if (downloadsDir != null) {
+                downloadsDir.mkdirs();
+                saveFile = new File(downloadsDir, SAVE_LOG_FILENAME);
+            }
+        } catch (Exception e) {
+            log("Primary Downloads dir unavailable: " + e.getMessage());
+        }
+
+        // Fallback: MediaStore.Downloads via app external files dir
+        if (saveFile == null) {
+            File appDownloads = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+            if (appDownloads != null) {
+                appDownloads.mkdirs();
+                saveFile = new File(appDownloads, SAVE_LOG_FILENAME);
+            }
+        }
+
+        if (saveFile == null) {
+            String err = "Could not determine Downloads directory for " + SAVE_LOG_FILENAME;
+            log(err);
+            if (showToast) {
+                runOnUiThread(() -> {
+                    Toast.makeText(this, err, Toast.LENGTH_LONG).show();
+                    showError(err);
+                });
+            }
+            return false;
+        }
+
+        try (FileOutputStream fos = new FileOutputStream(saveFile)) {
+            fos.write(bytes);
+            fos.flush();
+            String msg = "Logs saved to " + saveFile.getAbsolutePath()
+                    + " (" + bytes.length + " bytes)";
+            log(msg);
+            if (showToast) {
+                runOnUiThread(() -> {
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                    log(msg);
+                });
+            }
+            return true;
+        } catch (IOException e) {
+            String err = "Failed to save " + SAVE_LOG_FILENAME + ": " + e.getMessage();
+            log(err);
+            if (showToast) {
+                runOnUiThread(() -> {
+                    Toast.makeText(this, err, Toast.LENGTH_LONG).show();
+                    showError(err);
+                });
+            }
+            return false;
+        }
+    }
+
     private void copyDll(File srcDir, String dll, File destDir) {
         if (srcDir == null || destDir == null) {
             return;
@@ -1024,6 +1134,7 @@ public class MainActivity extends Activity {
     private void log(String message) {
         Log.d("MainActivity", message);
         logBuilder.append(message).append("\n");
+        crashLogBuffer.add(message);
         runOnUiThread(() -> logText.setText(logBuilder.toString()));
         logToFile(message);
     }
