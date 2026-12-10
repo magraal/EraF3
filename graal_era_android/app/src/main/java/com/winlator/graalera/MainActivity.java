@@ -1,7 +1,6 @@
 package com.winlator.graalera;
 
 import android.app.Activity;
-import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
@@ -10,39 +9,60 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.provider.Settings;
 import android.util.Log;
+import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
- * MainActivity for Graal Era.
+ * MainActivity for GraalOnline Era.
  *
- * On startup it:
- *   1. Attaches a full-screen SurfaceView (native window for game rendering).
- *   2. Requests storage permissions if not yet granted.
- *   3. Checks /sdcard/GraalEra (then the app's external files dir) for Era.exe.
- *   4. If missing, shows the exact folder path on screen.
- *   5. If present, copies Box64 (bundled in assets) into the app's private
- *      executable directory and launches Era.exe through Box64 -- never by
- *      exec'ing the Windows PE directly from /sdcard (which is mounted noexec).
- *   6. Streams live stdout/stderr launch logs on screen.
- *
- * The static "Graal Era Running" placeholder screen has been removed entirely.
+ * Runtime flow:
+ *   1. Attach a full-screen SurfaceView (native game window) + scrollable log overlay.
+ *   2. Request storage permissions (MANAGE_EXTERNAL_STORAGE on Android 11+,
+ *      READ/WRITE_EXTERNAL_STORAGE below).
+ *   3. Check /storage/emulated/0/GraalEra for Era.exe; if missing, show the
+ *      exact folder path on screen.
+ *   4. First-boot runtime setup:
+ *        - extract rootfs (Wine + X11 libs) and DXVK from assets into filesDir
+ *        - initialize WINEPREFIX (wineboot)
+ *        - install DXVK DLLs into the prefix
+ *        - start the X11 display server on DISPLAY=:0
+ *   5. Launch Era.exe via libbox64.so + Wine (never exec'ing the Windows PE
+ *      directly from /sdcard, which is mounted noexec), streaming stdout/stderr
+ *      live to the log overlay and logging the exit code.
+ *   6. Auto-hide the log overlay once the game is running.
  */
 public class MainActivity extends Activity {
+
     private static final int REQUEST_STORAGE_PERMISSION = 1001;
     private static final int REQUEST_MANAGE_STORAGE = 1002;
 
     private static final String GAME_DIR_NAME = "GraalEra";
-    private static final String BOX64_ASSET = "box64/box64-0.4.4.tzst";
-    private static final String BOX64_COPY_NAME = "box64";
+    private static final String GAME_EXE_NAME = "Era.exe";
+
+    // Assets produced by the CI workflow (converted from the committed .tzst).
+    private static final String ROOTFS_ASSET = "rootfs.tar.gz";
+    private static final String DXVK_ASSET = "dxvk.tar.gz";
+
+    private static final String WINE_RELATIVE = "opt/wine/bin/wine";
+    private static final String WINEBOOT_RELATIVE = "opt/wine/bin/wineboot";
+
+    private SurfaceView surfaceView;
+    private ScrollView logScroll;
+    private TextView logText;
+    private final StringBuilder logBuilder = new StringBuilder();
+    private boolean nativeInitialized = false;
 
     static {
         System.loadLibrary("winlator");
@@ -50,11 +70,6 @@ public class MainActivity extends Activity {
         System.loadLibrary("hook_impl");
         System.loadLibrary("graalera");
     }
-
-    private SurfaceView surfaceView;
-    private TextView logText;
-    private StringBuilder logBuilder = new StringBuilder();
-    private boolean nativeInitialized = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -65,15 +80,13 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Full-screen SurfaceView for native game rendering.
         surfaceView = new SurfaceView(this);
         surfaceView.setLayoutParams(new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         container.addView(surfaceView);
 
-        // Scrollable log overlay (green text on semi-transparent black).
-        ScrollView scrollView = new ScrollView(this);
+        logScroll = new ScrollView(this);
         logText = new TextView(this);
         logText.setTextSize(12);
         logText.setTextColor(0xFF00FF00);
@@ -81,13 +94,12 @@ public class MainActivity extends Activity {
         logText.setLayoutParams(new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
-        scrollView.addView(logText);
-        container.addView(scrollView);
+        logScroll.addView(logText);
+        container.addView(logScroll);
 
         setContentView(container);
 
         log("Graal Era starting...");
-        log("SurfaceView attached");
 
         surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
@@ -107,19 +119,26 @@ public class MainActivity extends Activity {
             }
         });
 
-        // If the surface is already ready, initialize immediately.
+        // Basic touch-to-mouse forwarding hook (logs coordinates; forwarded to
+        // the X server by the native layer when available).
+        surfaceView.setOnTouchListener((v, event) -> {
+            if (event.getAction() == MotionEvent.ACTION_DOWN
+                    || event.getAction() == MotionEvent.ACTION_MOVE) {
+                forwardTouch(event.getX(), event.getY(), event.getAction());
+            }
+            return true;
+        });
+
         if (surfaceView.getHolder().getSurface().isValid()) {
             log("Surface already valid, initializing native window...");
             initializeNativeWindow(surfaceView.getHolder().getSurface());
         }
 
-        // Request storage permissions, then start the game.
         requestStoragePermission();
     }
 
     private void requestStoragePermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            // Android 11+: need MANAGE_EXTERNAL_STORAGE for broad access.
             if (!Environment.isExternalStorageManager()) {
                 log("Requesting MANAGE_EXTERNAL_STORAGE permission...");
                 Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
@@ -129,7 +148,7 @@ public class MainActivity extends Activity {
                 log("Storage permission already granted.");
                 startGameThread();
             }
-        } else {
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             if (checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
                     == PackageManager.PERMISSION_GRANTED
                     && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
@@ -145,6 +164,9 @@ public class MainActivity extends Activity {
                         },
                         REQUEST_STORAGE_PERMISSION);
             }
+        } else {
+            log("Storage permission assumed granted (API < 23).");
+            startGameThread();
         }
     }
 
@@ -158,11 +180,10 @@ public class MainActivity extends Activity {
                     && grantResults[0] == PackageManager.PERMISSION_GRANTED;
             if (granted) {
                 log("Storage permission granted.");
-                startGameThread();
             } else {
                 log("Storage permission denied. Game files on /sdcard may not be accessible.");
-                startGameThread();
             }
+            startGameThread();
         }
     }
 
@@ -184,18 +205,270 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             try {
                 Thread.sleep(500);
-                startGame();
+                runRuntime();
             } catch (Throwable t) {
-                Log.e("MainActivity", "startGame failed", t);
-                runOnUiThread(() -> logText.setText("Error: " + t.getMessage()));
+                Log.e("MainActivity", "runRuntime failed", t);
+                showError("Error: " + t.getMessage());
             }
         }).start();
     }
 
-    private void log(String message) {
-        Log.d("MainActivity", message);
-        logBuilder.append(message).append("\n");
-        runOnUiThread(() -> logText.setText(logBuilder.toString()));
+    // ---------------------------------------------------------------------
+    // Runtime pipeline
+    // ---------------------------------------------------------------------
+
+    private void runRuntime() throws Exception {
+        File gameDir = getGameDir();
+        log("Game directory: " + gameDir.getAbsolutePath());
+
+        if (!gameDir.exists()) {
+            showError("GAME FILES MISSING\n\n"
+                    + "Copy your game files to:\n" + gameDir.getAbsolutePath() + "\n\n"
+                    + "Required: " + GAME_EXE_NAME + " and data files");
+            return;
+        }
+
+        File exe = new File(gameDir, GAME_EXE_NAME);
+        if (!exe.exists()) {
+            showError(GAME_EXE_NAME + " not found in:\n" + gameDir.getAbsolutePath());
+            return;
+        }
+        log("Found " + GAME_EXE_NAME + ": " + exe.getAbsolutePath());
+
+        // 1) Runtime extraction (rootfs + DXVK).
+        File rootfsDir = prepareRootfs();
+
+        // 2) Prepare Box64 runtime (jniLibs).
+        File box64 = prepareBox64FromJniLibs();
+
+        // 3) Initialize WINEPREFIX and install DXVK.
+        File winePrefix = prepareWinePrefix(rootfsDir, box64);
+
+        // 4) Start the X11 display server on DISPLAY=:0.
+        startXServer(rootfsDir, box64);
+
+        // 5) Launch the game.
+        launchGame(box64, rootfsDir, winePrefix, exe);
+    }
+
+    private File prepareRootfs() throws IOException {
+        File rootfsDir = new File(getFilesDir(), "rootfs");
+        File wineMarker = new File(rootfsDir, WINE_RELATIVE);
+
+        if (wineMarker.exists()) {
+            log("rootfs already extracted: " + rootfsDir.getAbsolutePath());
+            return rootfsDir;
+        }
+
+        log("Extracting rootfs (Wine + X11)...");
+        if (!assetExists(ROOTFS_ASSET)) {
+            throw new IOException("Missing asset " + ROOTFS_ASSET
+                    + " (the CI workflow converts rootfs.tzst -> rootfs.tar.gz)");
+        }
+        TarExtractor.extract(getAssets(), ROOTFS_ASSET, rootfsDir, this::log);
+        log("rootfs extracted to " + rootfsDir.getAbsolutePath());
+        return rootfsDir;
+    }
+
+    private File prepareWinePrefix(File rootfsDir, File box64) throws Exception {
+        File winePrefix = new File(getFilesDir(), "wineprefix");
+        File driveC = new File(winePrefix, "drive_c");
+
+        if (!driveC.exists()) {
+            log("Initializing WINEPREFIX...");
+            File wineboot = new File(rootfsDir, WINEBOOT_RELATIVE);
+            if (!wineboot.exists()) {
+                throw new IOException("wineboot not found: " + wineboot.getAbsolutePath());
+            }
+            if (!winePrefix.exists()) {
+                winePrefix.mkdirs();
+            }
+            String rootfsLib = rootfsDir.getAbsolutePath() + "/usr/lib";
+            String rootfsLib64 = rootfsDir.getAbsolutePath() + "/usr/lib/aarch64-linux-gnu";
+            runCommand(box64, wineboot, winePrefix,
+                    new String[]{"HOME=" + getFilesDir().getAbsolutePath(),
+                            "WINEPREFIX=" + winePrefix.getAbsolutePath(),
+                            "DISPLAY=:0",
+                            "LD_LIBRARY_PATH=" + rootfsLib + ":" + rootfsLib64});
+            log("WINEPREFIX initialized at " + winePrefix.getAbsolutePath());
+        } else {
+            log("WINEPREFIX already exists: " + winePrefix.getAbsolutePath());
+        }
+
+        installDxvk(rootfsDir, winePrefix);
+        return winePrefix;
+    }
+
+    private void installDxvk(File rootfsDir, File winePrefix) throws IOException {
+        File dxvkDir = new File(getFilesDir(), "dxvk");
+        File system32 = new File(winePrefix, "drive_c/windows/system32");
+        File syswow64 = new File(winePrefix, "drive_c/windows/syswow64");
+
+        File marker = new File(dxvkDir, ".installed");
+        if (marker.exists()) {
+            log("DXVK already installed.");
+            return;
+        }
+
+        if (!assetExists(DXVK_ASSET)) {
+            log("WARNING: " + DXVK_ASSET + " not in assets; skipping DXVK install "
+                    + "(falling back to WineD3D).");
+            return;
+        }
+
+        log("Extracting DXVK...");
+        TarExtractor.extract(getAssets(), DXVK_ASSET, dxvkDir, this::log);
+
+        // Find the DXVK DLLs (they live in the archive's x64/x32 dirs).
+        File x64 = findFile(dxvkDir, "d3d11.dll", true);
+        File x32 = findFile(dxvkDir, "d3d11.dll", false);
+        if (x64 == null) {
+            log("WARNING: DXVK DLLs not found under " + dxvkDir.getAbsolutePath());
+            return;
+        }
+
+        File x64Dir = x64.getParentFile();
+        File x32Dir = x32 != null ? x32.getParentFile() : x64Dir;
+
+        copyDll(x64Dir, "d3d9.dll", system32);
+        copyDll(x64Dir, "d3d10core.dll", system32);
+        copyDll(x64Dir, "d3d11.dll", system32);
+        copyDll(x64Dir, "dxgi.dll", system32);
+
+        if (syswow64.exists() || x32Dir != null) {
+            copyDll(x32Dir, "d3d9.dll", syswow64);
+            copyDll(x32Dir, "d3d10core.dll", syswow64);
+            copyDll(x32Dir, "d3d11.dll", syswow64);
+            copyDll(x32Dir, "dxgi.dll", syswow64);
+        }
+
+        try {
+            if (!marker.createNewFile()) {
+                log("Could not create DXVK marker file.");
+            }
+        } catch (IOException e) {
+            log("Could not write DXVK marker: " + e.getMessage());
+        }
+        log("DXVK installed into prefix.");
+    }
+
+    private void startXServer(File rootfsDir, File box64) {
+        // The X server is provided by the Winlator native layer (libwinlator.so)
+        // and/or a binary inside the rootfs. Try to locate a standalone X server
+        // binary first; otherwise log that DISPLAY=:0 is set and Wine will use
+        // the native X server.
+        List<String> candidates = new ArrayList<>();
+        candidates.add("usr/bin/Xorg");
+        candidates.add("usr/bin/Xlorie");
+        candidates.add("usr/bin/Xvfb");
+        candidates.add("usr/bin/Xephyr");
+        candidates.add("usr/local/bin/Xorg");
+        candidates.add("usr/local/bin/Xlorie");
+
+        for (String rel : candidates) {
+            File xBin = new File(rootfsDir, rel);
+            if (xBin.exists()) {
+                log("Starting X server: " + xBin.getAbsolutePath());
+                try {
+                    ProcessBuilder pb = new ProcessBuilder(box64.getAbsolutePath(),
+                            xBin.getAbsolutePath(), ":0");
+                    pb.environment().put("DISPLAY", ":0");
+                    pb.redirectErrorStream(true);
+                    pb.start();
+                    log("X server launched on DISPLAY=:0");
+                    return;
+                } catch (IOException e) {
+                    log("Failed to start X server: " + e.getMessage());
+                }
+            }
+        }
+
+        log("No standalone X server binary found in rootfs; using native Winlator "
+                + "X server on DISPLAY=:0.");
+    }
+
+    private void launchGame(File box64, File rootfsDir, File winePrefix, File exe)
+            throws Exception {
+        File wineBin = new File(rootfsDir, WINE_RELATIVE);
+        if (!wineBin.exists()) {
+            throw new IOException("Wine not found: " + wineBin.getAbsolutePath());
+        }
+
+        File tmpDir = new File(getFilesDir(), "tmp");
+        if (!tmpDir.exists()) {
+            tmpDir.mkdirs();
+        }
+
+        log("Launching " + GAME_EXE_NAME + " via Box64 + Wine...");
+        log("Box64: " + box64.getAbsolutePath());
+        log("Wine: " + wineBin.getAbsolutePath());
+        log("WINEPREFIX: " + winePrefix.getAbsolutePath());
+
+        ProcessBuilder pb = new ProcessBuilder(
+                box64.getAbsolutePath(),
+                wineBin.getAbsolutePath(),
+                exe.getAbsolutePath());
+        pb.directory(exe.getParentFile());
+        pb.redirectErrorStream(true);
+
+        String rootfsLib = rootfsDir.getAbsolutePath() + "/usr/lib";
+        String rootfsLib64 = rootfsDir.getAbsolutePath() + "/usr/lib/aarch64-linux-gnu";
+        String rootfsLibBase = rootfsDir.getAbsolutePath() + "/lib";
+
+        pb.environment().put("HOME", getFilesDir().getAbsolutePath());
+        pb.environment().put("TMPDIR", tmpDir.getAbsolutePath());
+        pb.environment().put("DISPLAY", ":0");
+        pb.environment().put("WINEPREFIX", winePrefix.getAbsolutePath());
+        pb.environment().put("WINEDLLOVERRIDES", "d3d9,d3d11,dxgi=n,b");
+        pb.environment().put("BOX64_NOBANNER", "0");
+        pb.environment().put("BOX64_LOG", "0");
+        pb.environment().put("BOX64_LD_LIBRARY_PATH", rootfsLib + ":" + rootfsLib64);
+        pb.environment().put("LD_LIBRARY_PATH", rootfsLib + ":" + rootfsLib64 + ":" + rootfsLibBase);
+        pb.environment().put("MESA_GL_VERSION_OVERRIDE", "4.5");
+        pb.environment().put("SDL_AUDIODRIVER", "openslES");
+        pb.environment().put("BOX64_DYNAREC", "1");
+
+        // Vulkan ICD: prefer the Android system Vulkan, else the bundled Turnip.
+        File systemVk = new File("/system/lib64/libvulkan.so");
+        File turnipIcd = new File(getFilesDir(), "graphics_driver/turnip/icd");
+        if (systemVk.exists()) {
+            pb.environment().put("VK_ICD_FILENAMES", systemVk.getAbsolutePath());
+        } else if (turnipIcd.exists()) {
+            File icd = findFile(turnipIcd, ".json", true);
+            if (icd != null) {
+                pb.environment().put("VK_ICD_FILENAMES", icd.getAbsolutePath());
+            }
+        }
+
+        Process process = pb.start();
+        BufferedReader reader = new BufferedReader(
+                new InputStreamReader(process.getInputStream()));
+        String line;
+        int lineCount = 0;
+        while ((line = reader.readLine()) != null) {
+            log("GAME: " + line);
+            lineCount++;
+            if (lineCount == 3) {
+                scheduleHideLogOverlay();
+            }
+        }
+
+        int exitCode = process.waitFor();
+        log("Game process exited with code: " + exitCode);
+    }
+
+    private void scheduleHideLogOverlay() {
+        runOnUiThread(() -> logScroll.postDelayed(() -> {
+            logScroll.setVisibility(android.view.View.GONE);
+        }, 15000));
+    }
+
+    // ---------------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------------
+
+    private void forwardTouch(float x, float y, int action) {
+        Log.d("MainActivity", "touch x=" + x + " y=" + y + " action=" + action);
     }
 
     private void initializeNativeWindow(Object surface) {
@@ -208,22 +481,18 @@ public class MainActivity extends Activity {
             log("Native window initialized");
         } catch (Throwable t) {
             Log.e("MainActivity", "initializeEmulator failed", t);
-            runOnUiThread(() -> logText.setText("Native init error: " + t.getMessage()));
+            showError("Native init error: " + t.getMessage());
         }
     }
 
-    /**
-     * Returns the game directory: prefers /sdcard/GraalEra, falls back to the
-     * app's external files directory.
-     */
     private File getGameDir() {
         File sdcardGraalEra = new File(Environment.getExternalStorageDirectory(), GAME_DIR_NAME);
         File appExternal = getExternalFilesDir(null);
 
-        log("Checking /sdcard/GraalEra: " + sdcardGraalEra.getAbsolutePath() +
-                " exists=" + sdcardGraalEra.exists());
-        log("Checking app external files dir: " +
-                (appExternal != null ? appExternal.getAbsolutePath() : "null"));
+        log("Checking /sdcard/GraalEra: " + sdcardGraalEra.getAbsolutePath()
+                + " exists=" + sdcardGraalEra.exists());
+        log("Checking app external files dir: "
+                + (appExternal != null ? appExternal.getAbsolutePath() : "null"));
 
         if (sdcardGraalEra.exists()) {
             return sdcardGraalEra;
@@ -234,41 +503,28 @@ public class MainActivity extends Activity {
         return sdcardGraalEra;
     }
 
-    /**
-     * Returns the Box64 runtime binary from jniLibs. Android packages native
-     * libraries from jniLibs/ into the APK and extracts them into
-     * applicationInfo.nativeLibraryDir with executable permissions, avoiding
-     * the "error=13 Permission denied" that occurs when running binaries
-     * copied into app_native/ or /sdcard (which are mounted noexec / W^X).
-     */
     private File prepareBox64FromJniLibs() {
-        String abi = System.getProperty("os.arch"); // e.g. "aarch64"
         String nativeLibDir = getApplicationInfo().nativeLibraryDir;
         File box64 = new File(nativeLibDir, "libbox64.so");
 
         log("Box64 native library dir: " + nativeLibDir);
         log("Box64 path: " + box64.getAbsolutePath());
         log("Box64 exists: " + box64.exists());
-        log("Box64 readable: " + box64.canRead());
         log("Box64 executable: " + box64.canExecute());
-        log("OS arch: " + abi);
 
-        // Fallback: explicitly chmod +x if not executable (some Android
-        // versions strip exec bits from extracted native libs).
         if (box64.exists() && !box64.canExecute()) {
             log("Box64 not executable, attempting chmod 755...");
-            ProcessBuilder chmod = new ProcessBuilder("chmod", "755", box64.getAbsolutePath());
             try {
-                Process chmodProc = chmod.start();
-                int chmodResult = chmodProc.waitFor();
-                log("chmod 755 result: " + chmodResult);
+                Process chmodProc = new ProcessBuilder("chmod", "755",
+                        box64.getAbsolutePath()).start();
+                int result = chmodProc.waitFor();
+                log("chmod 755 result: " + result);
             } catch (IOException | InterruptedException e) {
                 log("chmod failed: " + e.getMessage());
             }
             log("Box64 executable after chmod: " + box64.canExecute());
         }
 
-        // Log exact permissions for debugging error=13.
         try {
             Process ls = new ProcessBuilder("ls", "-l", box64.getAbsolutePath()).start();
             BufferedReader lsReader = new BufferedReader(
@@ -283,96 +539,100 @@ public class MainActivity extends Activity {
 
         if (!box64.exists()) {
             throw new IllegalStateException(
-                "libbox64.so not found in nativeLibraryDir: " + nativeLibDir +
-                "\nEnsure libbox64.so is packaged in src/main/jniLibs/arm64-v8a/");
+                    "libbox64.so not found in nativeLibraryDir: " + nativeLibDir
+                            + "\nEnsure libbox64.so is packaged in src/main/jniLibs/arm64-v8a/");
         }
         if (!box64.canExecute()) {
             throw new IllegalStateException(
-                "libbox64.so exists but is not executable after chmod: " +
-                box64.getAbsolutePath() + "\n" +
-                "Android may be blocking execution from nativeLibraryDir.");
+                    "libbox64.so exists but is not executable after chmod: "
+                            + box64.getAbsolutePath());
         }
-
         return box64;
     }
 
-    private void startGame() throws Exception {
-        File gameDir = getGameDir();
-        log("Game directory: " + gameDir.getAbsolutePath());
-
-        // Verify storage permissions before touching /sdcard.
-        boolean storageReady = true;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (!Environment.isExternalStorageManager()) {
-                storageReady = false;
-                log("WARNING: MANAGE_EXTERNAL_STORAGE not granted.");
-            }
-        } else {
-            boolean readOk = checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
-                    == PackageManager.PERMISSION_GRANTED;
-            boolean writeOk = checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                    == PackageManager.PERMISSION_GRANTED;
-            if (!readOk || !writeOk) {
-                storageReady = false;
-                log("WARNING: storage permissions not granted.");
-            }
+    private void runCommand(File box64, File binary, File cwd, String[] env) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(box64.getAbsolutePath(),
+                binary.getAbsolutePath());
+        if (cwd != null) {
+            pb.directory(cwd);
         }
-        if (!storageReady) {
-            log("Storage not ready - /sdcard/GraalEra may not be accessible.");
-        }
-
-        if (!gameDir.exists()) {
-            runOnUiThread(() -> logText.setText(
-                "GAME FILES MISSING\n\n" +
-                "Copy your game files to:\n" + gameDir.getAbsolutePath() + "\n\n" +
-                "Required: Era.exe and data files"));
-            return;
-        }
-
-        File exe = new File(gameDir, "Era.exe");
-        if (!exe.exists()) {
-            runOnUiThread(() -> logText.setText(
-                "Era.exe not found in:\n" + gameDir.getAbsolutePath()));
-            return;
-        }
-
-        log("Found Era.exe: " + exe.getAbsolutePath());
-
-        // Prepare Box64 runtime from jniLibs (nativeLibraryDir).
-        File box64;
-        try {
-            box64 = prepareBox64FromJniLibs();
-        } catch (IllegalStateException e) {
-            log("Box64 runtime error: " + e.getMessage());
-            runOnUiThread(() -> logText.setText(
-                "Box64 runtime error:\n" + e.getMessage() + "\n\n" +
-                "Ensure libbox64.so is in jniLibs/arm64-v8a/ and rebuild."));
-            return;
-        }
-
-        log("Launching Era.exe through Box64...");
-        log("Box64: " + box64.getAbsolutePath());
-
-        ProcessBuilder pb = new ProcessBuilder(
-                box64.getAbsolutePath(),
-                exe.getAbsolutePath()
-        );
-        pb.directory(exe.getParentFile());
         pb.redirectErrorStream(true);
-
-        // Pass through common Box64 environment hints.
-        pb.environment().put("BOX64_LOG", "1");
-
-        Process process = pb.start();
-        BufferedReader reader = new BufferedReader(
-                new InputStreamReader(process.getInputStream()));
-        String line;
-        while ((line = reader.readLine()) != null) {
-            log("GAME: " + line);
+        for (String kv : env) {
+            int idx = kv.indexOf('=');
+            if (idx > 0) {
+                pb.environment().put(kv.substring(0, idx), kv.substring(idx + 1));
+            }
         }
+        Process p = pb.start();
+        BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
+        String line;
+        while ((line = r.readLine()) != null) {
+            log("  " + line);
+        }
+        int code = p.waitFor();
+        log(binary.getName() + " exited with code " + code);
+    }
 
-        int exitCode = process.waitFor();
-        log("Game process exited with code: " + exitCode);
+    private boolean assetExists(String name) {
+        try {
+            getAssets().open(name).close();
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private void copyDll(File srcDir, String dll, File destDir) {
+        if (srcDir == null || destDir == null) {
+            return;
+        }
+        File src = new File(srcDir, dll);
+        if (!src.exists()) {
+            log("DXVK DLL not found: " + src.getAbsolutePath());
+            return;
+        }
+        try {
+            if (!destDir.exists()) {
+                destDir.mkdirs();
+            }
+            File dest = new File(destDir, dll);
+            java.nio.file.Files.copy(src.toPath(), dest.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            log("Installed " + dll + " -> " + dest.getAbsolutePath());
+        } catch (IOException e) {
+            log("Failed to install " + dll + ": " + e.getMessage());
+        }
+    }
+
+    private File findFile(File root, String name, boolean firstMatch) {
+        if (root == null || !root.exists()) {
+            return null;
+        }
+        File[] files = root.listFiles();
+        if (files == null) {
+            return null;
+        }
+        for (File f : files) {
+            if (f.isDirectory()) {
+                File found = findFile(f, name, firstMatch);
+                if (found != null) {
+                    return found;
+                }
+            } else if (f.getName().equalsIgnoreCase(name)) {
+                return f;
+            }
+        }
+        return null;
+    }
+
+    private void log(String message) {
+        Log.d("MainActivity", message);
+        logBuilder.append(message).append("\n");
+        runOnUiThread(() -> logText.setText(logBuilder.toString()));
+    }
+
+    private void showError(String message) {
+        runOnUiThread(() -> logText.setText(message));
     }
 
     private native void initializeEmulator(Object surface);

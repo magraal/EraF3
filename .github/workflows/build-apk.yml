@@ -38,6 +38,40 @@ jobs:
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
           sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;25.2.9519653" "cmake;3.22.1"
 
+      - name: Verify runtime components
+        run: |
+          set -e
+          # libbox64.so must be present in jniLibs for arm64-v8a.
+          if [ ! -f "graal_era_android/app/src/main/jniLibs/arm64-v8a/libbox64.so" ]; then
+            echo "::error::libbox64.so missing from jniLibs/arm64-v8a/"
+            exit 1
+          fi
+          echo "libbox64.so present: $(ls -lh graal_era_android/app/src/main/jniLibs/arm64-v8a/libbox64.so | awk '{print $5}')"
+          # Wine/X11 rootfs must be present.
+          if [ ! -f "graal_era_android/app/src/main/assets/rootfs.tzst" ]; then
+            echo "::error::rootfs.tzst (Wine+X11) missing from assets/"
+            exit 1
+          fi
+          echo "rootfs.tzst present."
+          # DXVK must be present.
+          if [ ! -f "graal_era_android/app/src/main/assets/dxwrapper/dxvk-2.4.1.tzst" ]; then
+            echo "::error::DXVK archive missing from assets/dxwrapper/"
+            exit 1
+          fi
+          echo "DXVK present."
+
+      # Convert the committed .tzst (zstd tar) runtime archives into .tar.gz
+      # so the app can extract them with plain Java (GZIPInputStream + tar).
+      - name: Convert runtime archives to .tar.gz for Java extraction
+        run: |
+          set -e
+          cd graal_era_android/app/src/main/assets
+          echo "Converting rootfs.tzst -> rootfs.tar.gz ..."
+          zstd -dc rootfs.tzst | gzip > rootfs.tar.gz
+          echo "Converting dxvk-2.4.1.tzst -> dxvk.tar.gz ..."
+          zstd -dc dxwrapper/dxvk-2.4.1.tzst | gzip > dxvk.tar.gz
+          ls -lh rootfs.tar.gz dxvk.tar.gz
+
       - name: Make gradlew executable
         run: cd graal_era_android && chmod +x ./gradlew
 
