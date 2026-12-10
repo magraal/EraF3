@@ -18,9 +18,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.InputStreamReader;
 
 /**
@@ -237,36 +235,91 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Copies the Box64 runtime from assets into the app's private executable
-     * directory so it can be executed (not from /sdcard which is mounted noexec).
+     * Returns the Box64 runtime binary from jniLibs. Android packages native
+     * libraries from jniLibs/ into the APK and extracts them into
+     * applicationInfo.nativeLibraryDir with executable permissions, avoiding
+     * the "error=13 Permission denied" that occurs when running binaries
+     * copied into app_native/ or /sdcard (which are mounted noexec / W^X).
      */
-    private File prepareBox64() throws IOException {
-        File privateDir = getDir("native", Context.MODE_PRIVATE);
-        File box64Exe = new File(privateDir, BOX64_COPY_NAME);
+    private File prepareBox64FromJniLibs() {
+        String abi = System.getProperty("os.arch"); // e.g. "aarch64"
+        String nativeLibDir = getApplicationInfo().nativeLibraryDir;
+        File box64 = new File(nativeLibDir, "libbox64.so");
 
-        if (!box64Exe.exists() || box64Exe.length() == 0) {
-            log("Extracting Box64 from assets to: " + box64Exe.getAbsolutePath());
-            try (InputStream in = getAssets().open(BOX64_ASSET);
-                 FileOutputStream out = new FileOutputStream(box64Exe)) {
-                byte[] buffer = new byte[8192];
-                int read;
-                while ((read = in.read(buffer)) != -1) {
-                    out.write(buffer, 0, read);
-                }
+        log("Box64 native library dir: " + nativeLibDir);
+        log("Box64 path: " + box64.getAbsolutePath());
+        log("Box64 exists: " + box64.exists());
+        log("Box64 readable: " + box64.canRead());
+        log("Box64 executable: " + box64.canExecute());
+        log("OS arch: " + abi);
+
+        // Fallback: explicitly chmod +x if not executable (some Android
+        // versions strip exec bits from extracted native libs).
+        if (box64.exists() && !box64.canExecute()) {
+            log("Box64 not executable, attempting chmod 755...");
+            ProcessBuilder chmod = new ProcessBuilder("chmod", "755", box64.getAbsolutePath());
+            try {
+                Process chmodProc = chmod.start();
+                int chmodResult = chmodProc.waitFor();
+                log("chmod 755 result: " + chmodResult);
+            } catch (IOException e) {
+                log("chmod failed: " + e.getMessage());
             }
-            // Make it executable (private app dir is not mounted noexec).
-            box64Exe.setExecutable(true, false);
-            log("Box64 extracted and made executable.");
-        } else {
-            log("Box64 already present at: " + box64Exe.getAbsolutePath());
+            log("Box64 executable after chmod: " + box64.canExecute());
         }
 
-        return box64Exe;
+        // Log exact permissions for debugging error=13.
+        try {
+            Process ls = new ProcessBuilder("ls", "-l", box64.getAbsolutePath()).start();
+            BufferedReader lsReader = new BufferedReader(
+                    new InputStreamReader(ls.getInputStream()));
+            String lsLine;
+            while ((lsLine = lsReader.readLine()) != null) {
+                log("LS: " + lsLine);
+            }
+        } catch (IOException e) {
+            log("ls failed: " + e.getMessage());
+        }
+
+        if (!box64.exists()) {
+            throw new IllegalStateException(
+                "libbox64.so not found in nativeLibraryDir: " + nativeLibDir +
+                "\nEnsure libbox64.so is packaged in src/main/jniLibs/arm64-v8a/");
+        }
+        if (!box64.canExecute()) {
+            throw new IllegalStateException(
+                "libbox64.so exists but is not executable after chmod: " +
+                box64.getAbsolutePath() + "\n" +
+                "Android may be blocking execution from nativeLibraryDir.");
+        }
+
+        return box64;
     }
 
     private void startGame() throws Exception {
         File gameDir = getGameDir();
         log("Game directory: " + gameDir.getAbsolutePath());
+
+        // Verify storage permissions before touching /sdcard.
+        boolean storageReady = true;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (!Environment.isExternalStorageManager()) {
+                storageReady = false;
+                log("WARNING: MANAGE_EXTERNAL_STORAGE not granted.");
+            }
+        } else {
+            boolean readOk = checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                    == PackageManager.PERMISSION_GRANTED;
+            boolean writeOk = checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    == PackageManager.PERMISSION_GRANTED;
+            if (!readOk || !writeOk) {
+                storageReady = false;
+                log("WARNING: storage permissions not granted.");
+            }
+        }
+        if (!storageReady) {
+            log("Storage not ready - /sdcard/GraalEra may not be accessible.");
+        }
 
         if (!gameDir.exists()) {
             runOnUiThread(() -> logText.setText(
@@ -285,15 +338,15 @@ public class MainActivity extends Activity {
 
         log("Found Era.exe: " + exe.getAbsolutePath());
 
-        // Prepare Box64 runtime from assets into app-private executable dir.
+        // Prepare Box64 runtime from jniLibs (nativeLibraryDir).
         File box64;
         try {
-            box64 = prepareBox64();
-        } catch (IOException e) {
-            log("Failed to extract Box64: " + e.getMessage());
+            box64 = prepareBox64FromJniLibs();
+        } catch (IllegalStateException e) {
+            log("Box64 runtime error: " + e.getMessage());
             runOnUiThread(() -> logText.setText(
-                "Box64 runtime missing from app assets.\n" +
-                "Cannot launch Windows game without Box64."));
+                "Box64 runtime error:\n" + e.getMessage() + "\n\n" +
+                "Ensure libbox64.so is in jniLibs/arm64-v8a/ and rebuild."));
             return;
         }
 
