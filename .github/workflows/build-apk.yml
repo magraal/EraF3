@@ -100,6 +100,17 @@ jobs:
           test -s "$ASSETS_DIR/dxwrapper/dxvk.tar" || { echo "::error::dxvk.tar missing or empty"; exit 1; }
           echo "dxvk.tar verified non-empty."
 
+      - name: Verify rootfs archive contains Wine binaries
+        run: |
+          set -e
+          ASSETS_DIR="graal_era_android/app/src/main/assets"
+          echo "Rootfs archive top-level contents:"
+          tar -tf "$ASSETS_DIR/rootfs.tar" | head -50
+          echo "Rootfs archive bin/ contents:"
+          tar -tf "$ASSETS_DIR/rootfs.tar" | grep -E '/bin/' | head -30 || true
+          echo "Rootfs archive opt/wine/bin/ contents:"
+          tar -tf "$ASSETS_DIR/rootfs.tar" | grep -E 'opt/wine.*/bin/' | head -30 || true
+
       - name: Make gradlew executable
         run: cd graal_era_android && chmod +x ./gradlew
 

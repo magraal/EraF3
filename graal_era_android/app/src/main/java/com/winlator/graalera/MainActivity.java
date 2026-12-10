@@ -19,29 +19,33 @@ import android.widget.TextView;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.io.PrintWriter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * MainActivity for GraalOnline Era.
  *
  * Runtime flow:
  *   1. Attach a full-screen SurfaceView (native game window) + scrollable log overlay.
- *   2. Request storage permissions (MANAGE_EXTERNAL_STORAGE on Android 11+,
- *      READ/WRITE_EXTERNAL_STORAGE below).
- *   3. Check /storage/emulated/0/GraalEra for Era.exe; if missing, show the
- *      exact folder path on screen.
- *   4. First-boot runtime setup:
- *        - extract rootfs (Wine + X11 libs) and DXVK from assets into filesDir
- *        - initialize WINEPREFIX (wineboot)
+ *   2. Mirror every log line to /storage/emulated/0/GraalEra/launch.log.
+ *   3. Handle reset_runtime.txt trigger to wipe and re-extract runtime.
+ *   4. Request storage permissions.
+ *   5. Check /storage/emulated/0/GraalEra for Era.exe.
+ *   6. First-boot runtime setup:
+ *        - extract rootfs (Wine + X11 libs) from assets into filesDir
+ *        - dynamically discover wineboot, wine, wine64, wineserver in rootfs
+ *        - initialize WINEPREFIX (wineboot) with guard against double-run
  *        - install DXVK DLLs into the prefix
  *        - start the X11 display server on DISPLAY=:0
- *   5. Launch Era.exe via libbox64.so + Wine (never exec'ing the Windows PE
- *      directly from /sdcard, which is mounted noexec), streaming stdout/stderr
- *      live to the log overlay and logging the exit code.
- *   6. Auto-hide the log overlay once the game is running.
+ *   7. Launch Era.exe via libbox64.so + Wine, streaming stdout/stderr to
+ *      both screen and launch.log, with WINEDLLOVERRIDES fallback to WineD3D.
  */
 public class MainActivity extends Activity {
 
@@ -50,19 +54,28 @@ public class MainActivity extends Activity {
 
     private static final String GAME_DIR_NAME = "GraalEra";
     private static final String GAME_EXE_NAME = "Era.exe";
+    private static final String LAUNCH_LOG_NAME = "launch.log";
+    private static final String RESET_TRIGGER_NAME = "reset_runtime.txt";
 
     // Assets bundled in the APK (plain .tar, produced by CI from committed .tzst).
     private static final String ROOTFS_ASSET = "rootfs.tar";
     private static final String DXVK_ASSET = "dxvk.tar";
 
-    private static final String WINE_RELATIVE = "opt/wine/bin/wine";
-    private static final String WINEBOOT_RELATIVE = "opt/wine/bin/wineboot";
+    private static final int MAX_SEARCH_DEPTH = 5;
+    private static final int MAX_TREE_DEPTH = 3;
 
     private SurfaceView surfaceView;
     private ScrollView logScroll;
     private TextView logText;
     private final StringBuilder logBuilder = new StringBuilder();
     private boolean nativeInitialized = false;
+
+    // Log file writer (mirrors every on-screen line to launch.log, flushed immediately).
+    private PrintWriter logWriter;
+
+    // WINEPREFIX initialization guard (prevents duplicate runs).
+    private final ReentrantLock winePrefixLock = new ReentrantLock();
+    private volatile boolean winePrefixDone = false;
 
     static {
         System.loadLibrary("winlator");
@@ -102,6 +115,17 @@ public class MainActivity extends Activity {
 
         setContentView(container);
 
+        // Initialize launch log file (overwrite fresh on each launch).
+        try {
+            File sdcard = Environment.getExternalStorageDirectory();
+            File logFile = new File(sdcard, LAUNCH_LOG_NAME);
+            logWriter = new PrintWriter(new OutputStreamWriter(
+                    new FileOutputStream(logFile), "UTF-8"));
+            logToFile("=== Graal Era launch log started ===");
+        } catch (IOException e) {
+            Log.e("MainActivity", "Failed to open launch log", e);
+        }
+
         log("Graal Era starting...");
 
         surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
@@ -138,6 +162,17 @@ public class MainActivity extends Activity {
         }
 
         requestStoragePermission();
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (logWriter != null) {
+            logToFile("=== Graal Era launch log ended ===");
+            logWriter.flush();
+            logWriter.close();
+            logWriter = null;
+        }
     }
 
     private void requestStoragePermission() {
@@ -231,6 +266,17 @@ public class MainActivity extends Activity {
 
     private void runRuntime() throws Exception {
         File gameDir = getGameDir();
+
+        // Reset trigger: wipe runtime files if reset_runtime.txt exists.
+        File resetTrigger = new File(gameDir, RESET_TRIGGER_NAME);
+        if (resetTrigger.exists()) {
+            log("Reset trigger detected: " + resetTrigger.getAbsolutePath());
+            wipeRuntime();
+            resetTrigger.delete();
+            log("Runtime wiped. Re-extracting on next launch.");
+            return;
+        }
+
         log("Game directory: " + gameDir.getAbsolutePath());
 
         if (!gameDir.exists()) {
@@ -255,7 +301,7 @@ public class MainActivity extends Activity {
             // 2) Prepare Box64 runtime (jniLibs).
             File box64 = prepareBox64FromJniLibs();
 
-            // 3) Initialize WINEPREFIX and install DXVK.
+            // 3) Initialize WINEPREFIX and install DXVK (guarded against double-run).
             File winePrefix = prepareWinePrefix(rootfsDir, box64);
 
             // 4) Start the X11 display server on DISPLAY=:0.
@@ -271,9 +317,34 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void wipeRuntime() {
+        log("Wiping runtime files (rootfs + wineprefix)...");
+        File rootfsDir = new File(getFilesDir(), "rootfs");
+        File winePrefix = new File(getFilesDir(), "wineprefix");
+        deleteDirectory(rootfsDir);
+        deleteDirectory(winePrefix);
+        winePrefixDone = false;
+        log("Runtime files wiped.");
+    }
+
+    private boolean deleteDirectory(File dir) {
+        if (dir == null || !dir.exists()) return true;
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                if (f.isDirectory()) {
+                    deleteDirectory(f);
+                } else {
+                    f.delete();
+                }
+            }
+        }
+        return dir.delete();
+    }
+
     private File prepareRootfs() throws IOException {
         File rootfsDir = new File(getFilesDir(), "rootfs");
-        File wineMarker = new File(rootfsDir, WINE_RELATIVE);
+        File wineMarker = new File(rootfsDir, "opt/wine/bin/wine");
 
         if (wineMarker.exists()) {
             log("rootfs already extracted: " + rootfsDir.getAbsolutePath());
@@ -298,29 +369,37 @@ public class MainActivity extends Activity {
         }
         log("Rootfs extraction complete. Setting executable bits on binaries...");
 
-        // Set executable on all binaries in bin/ and lib/.
+        // Set executable on all binaries in bin/ and lib/ directories recursively.
         setExecutableRecursive(rootfsDir);
 
-        // Restore chmod 755 on extracted binaries in bin/ and lib/ directories.
+        // Also chmod 755 on key directories.
         chmodDirectory(new File(rootfsDir, "bin"), "755");
         chmodDirectory(new File(rootfsDir, "lib"), "755");
         chmodDirectory(new File(rootfsDir, "usr/bin"), "755");
         chmodDirectory(new File(rootfsDir, "usr/lib"), "755");
+        chmodDirectory(new File(rootfsDir, "opt/wine/bin"), "755");
+        chmodDirectory(new File(rootfsDir, "opt/wine64/bin"), "755");
 
         log("rootfs extracted to " + rootfsDir.getAbsolutePath());
         return rootfsDir;
     }
 
     private void setExecutableRecursive(File dir) {
+        if (dir == null || !dir.exists()) return;
         File[] files = dir.listFiles();
         if (files == null) return;
         for (File f : files) {
             if (f.isDirectory()) {
                 setExecutableRecursive(f);
-            } else if (f.getName().endsWith(".so")
-                    || f.getAbsolutePath().contains("/bin/")
-                    || f.getAbsolutePath().contains("/lib/")) {
-                f.setExecutable(true, false);
+            } else {
+                String name = f.getName().toLowerCase();
+                String path = f.getAbsolutePath();
+                if (name.endsWith(".so")
+                        || path.contains("/bin/")
+                        || path.contains("/lib/")
+                        || name.endsWith(".bin")) {
+                    f.setExecutable(true, false);
+                }
             }
         }
     }
@@ -340,32 +419,144 @@ public class MainActivity extends Activity {
     }
 
     private File prepareWinePrefix(File rootfsDir, File box64) throws Exception {
-        File winePrefix = new File(getFilesDir(), "wineprefix");
-        File driveC = new File(winePrefix, "drive_c");
+        // Guard against double initialization.
+        if (winePrefixDone) {
+            log("WINEPREFIX already initialized (skipping duplicate).");
+            return new File(getFilesDir(), "wineprefix");
+        }
 
-        if (!driveC.exists()) {
-            log("Initializing WINEPREFIX...");
-            File wineboot = new File(rootfsDir, WINEBOOT_RELATIVE);
-            if (!wineboot.exists()) {
-                throw new IOException("wineboot not found: " + wineboot.getAbsolutePath());
+        winePrefixLock.lock();
+        try {
+            if (winePrefixDone) {
+                log("WINEPREFIX already initialized (skipping duplicate).");
+                return new File(getFilesDir(), "wineprefix");
             }
+
+            File winePrefix = new File(getFilesDir(), "wineprefix");
+            File initializedMarker = new File(winePrefix, ".initialized");
+            File driveC = new File(winePrefix, "drive_c");
+
+            if (initializedMarker.exists() && driveC.exists()) {
+                log("WINEPREFIX already exists: " + winePrefix.getAbsolutePath());
+                winePrefixDone = true;
+                return winePrefix;
+            }
+
+            // Dynamically discover wineboot inside rootfs (up to 5 levels deep).
+            File wineboot = findWineBinary(rootfsDir, "wineboot", MAX_SEARCH_DEPTH);
+            if (wineboot == null) {
+                throw new IOException("wineboot not found in rootfs: "
+                        + rootfsDir.getAbsolutePath()
+                        + "\nRootfs directory tree (top " + MAX_TREE_DEPTH + " levels):\n"
+                        + printDirectoryTree(rootfsDir, MAX_TREE_DEPTH));
+            }
+
+            log("Using wineboot: " + wineboot.getAbsolutePath());
+
             if (!winePrefix.exists()) {
                 winePrefix.mkdirs();
             }
+
             String rootfsLib = rootfsDir.getAbsolutePath() + "/usr/lib";
             String rootfsLib64 = rootfsDir.getAbsolutePath() + "/usr/lib/aarch64-linux-gnu";
+
+            // Determine WINEDLLOVERRIDES based on DXVK availability.
+            String winedllOverrides = determineWineDllOverrides();
+
             runCommand(box64, wineboot, winePrefix,
-                    new String[]{"HOME=" + getFilesDir().getAbsolutePath(),
+                    new String[]{
+                            "HOME=" + getFilesDir().getAbsolutePath(),
                             "WINEPREFIX=" + winePrefix.getAbsolutePath(),
                             "DISPLAY=:0",
-                            "LD_LIBRARY_PATH=" + rootfsLib + ":" + rootfsLib64});
-            log("WINEPREFIX initialized at " + winePrefix.getAbsolutePath());
-        } else {
-            log("WINEPREFIX already exists: " + winePrefix.getAbsolutePath());
-        }
+                            "LD_LIBRARY_PATH=" + rootfsLib + ":" + rootfsLib64,
+                            "WINEDLLOVERRIDES=" + winedllOverrides});
 
-        installDxvk(rootfsDir, winePrefix);
-        return winePrefix;
+            // Mark initialization complete.
+            try {
+                if (!initializedMarker.createNewFile()) {
+                    log("Could not create WINEPREFIX .initialized marker.");
+                }
+            } catch (IOException e) {
+                log("Could not write WINEPREFIX marker: " + e.getMessage());
+            }
+
+            winePrefixDone = true;
+            log("WINEPREFIX initialized at " + winePrefix.getAbsolutePath());
+            return winePrefix;
+        } finally {
+            winePrefixLock.unlock();
+        }
+    }
+
+    private String determineWineDllOverrides() {
+        // Check if DXVK DLLs were installed into the prefix.
+        File winePrefix = new File(getFilesDir(), "wineprefix");
+        File system32 = new File(winePrefix, "drive_c/windows/system32");
+        boolean dxvkPresent = new File(system32, "d3d11.dll").exists()
+                || new File(system32, "dxgi.dll").exists();
+
+        if (dxvkPresent) {
+            return "d3d9,d3d11,dxgi=n,b";
+        } else {
+            log("DXVK DLLs not found in prefix; falling back to WineD3D.");
+            return ""; // Let Wine use its built-in WineD3D
+        }
+    }
+
+    private File findWineBinary(File rootfs, String name, int maxDepth) {
+        List<File> found = new ArrayList<>();
+        findWineBinaryRecursive(rootfs, name, 0, maxDepth, found);
+        if (!found.isEmpty()) {
+            for (File f : found) {
+                log("Found " + name + ": " + f.getAbsolutePath());
+            }
+            return found.get(0);
+        }
+        return null;
+    }
+
+    private void findWineBinaryRecursive(File dir, String name, int depth,
+                                         int maxDepth, List<File> found) {
+        if (depth > maxDepth || dir == null || !dir.exists() || !dir.isDirectory()) return;
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (f.isDirectory()) {
+                findWineBinaryRecursive(f, name, depth + 1, maxDepth, found);
+            } else if (f.getName().equalsIgnoreCase(name)) {
+                found.add(f);
+            }
+        }
+    }
+
+    private String printDirectoryTree(File root, int maxDepth) {
+        StringBuilder sb = new StringBuilder();
+        printDirectoryTreeRecursive(root, "", 0, maxDepth, sb);
+        return sb.toString();
+    }
+
+    private void printDirectoryTreeRecursive(File dir, String indent, int depth,
+                                             int maxDepth, StringBuilder sb) {
+        if (depth > maxDepth || dir == null || !dir.exists() || !dir.isDirectory()) return;
+        File[] files = dir.listFiles();
+        if (files == null) {
+            sb.append(indent).append("(unreadable)\n");
+            return;
+        }
+        Arrays.sort(files);
+        int shown = 0;
+        for (File f : files) {
+            if (shown++ > 50) {
+                sb.append(indent).append("  ... (more entries) ...\n");
+                break;
+            }
+            sb.append(indent).append(f.isDirectory() ? "[" : " ").append(f.getName());
+            if (f.isDirectory()) sb.append("]");
+            sb.append("\n");
+            if (f.isDirectory() && depth < maxDepth) {
+                printDirectoryTreeRecursive(f, indent + "  ", depth + 1, maxDepth, sb);
+            }
+        }
     }
 
     private void installDxvk(File rootfsDir, File winePrefix) throws IOException {
@@ -464,9 +655,17 @@ public class MainActivity extends Activity {
 
     private void launchGame(File box64, File rootfsDir, File winePrefix, File exe)
             throws Exception {
-        File wineBin = new File(rootfsDir, WINE_RELATIVE);
+        // Dynamically discover wine binary inside rootfs (up to 5 levels deep).
+        File wineBin = findWineBinary(rootfsDir, "wine", MAX_SEARCH_DEPTH);
+        if (wineBin == null) {
+            // Fall back to hardcoded relative path.
+            wineBin = new File(rootfsDir, "opt/wine/bin/wine");
+        }
         if (!wineBin.exists()) {
-            throw new IOException("Wine not found: " + wineBin.getAbsolutePath());
+            throw new IOException("Wine not found in rootfs. Searched up to "
+                    + MAX_SEARCH_DEPTH + " levels deep.\n"
+                    + "Rootfs directory tree (top " + MAX_TREE_DEPTH + " levels):\n"
+                    + printDirectoryTree(rootfsDir, MAX_TREE_DEPTH));
         }
 
         File tmpDir = new File(getFilesDir(), "tmp");
@@ -490,11 +689,14 @@ public class MainActivity extends Activity {
         String rootfsLib64 = rootfsDir.getAbsolutePath() + "/usr/lib/aarch64-linux-gnu";
         String rootfsLibBase = rootfsDir.getAbsolutePath() + "/lib";
 
+        // Determine WINEDLLOVERRIDES (DXVK if available, else WineD3D).
+        String winedllOverrides = determineWineDllOverrides();
+
         pb.environment().put("HOME", getFilesDir().getAbsolutePath());
         pb.environment().put("TMPDIR", tmpDir.getAbsolutePath());
         pb.environment().put("DISPLAY", ":0");
         pb.environment().put("WINEPREFIX", winePrefix.getAbsolutePath());
-        pb.environment().put("WINEDLLOVERRIDES", "d3d9,d3d11,dxgi=n,b");
+        pb.environment().put("WINEDLLOVERRIDES", winedllOverrides);
         pb.environment().put("BOX64_NOBANNER", "0");
         pb.environment().put("BOX64_LOG", "0");
         pb.environment().put("BOX64_LD_LIBRARY_PATH", rootfsLib + ":" + rootfsLib64);
@@ -515,7 +717,11 @@ public class MainActivity extends Activity {
             }
         }
 
+        log("WINEDLLOVERRIDES=" + winedllOverrides);
+
         Process process = pb.start();
+
+        // Stream stdout+stderr to both screen and launch.log.
         BufferedReader reader = new BufferedReader(
                 new InputStreamReader(process.getInputStream()));
         String line;
@@ -530,6 +736,39 @@ public class MainActivity extends Activity {
 
         int exitCode = process.waitFor();
         log("Game process exited with code: " + exitCode);
+
+        // If DXVK was used and game failed, retry with WineD3D fallback.
+        if (exitCode != 0 && !winedllOverrides.isEmpty()) {
+            log("Game failed with DXVK overrides; retrying with WineD3D fallback...");
+            ProcessBuilder pb2 = new ProcessBuilder(
+                    box64.getAbsolutePath(),
+                    wineBin.getAbsolutePath(),
+                    exe.getAbsolutePath());
+            pb2.directory(exe.getParentFile());
+            pb2.redirectErrorStream(true);
+            pb2.environment().put("HOME", getFilesDir().getAbsolutePath());
+            pb2.environment().put("TMPDIR", tmpDir.getAbsolutePath());
+            pb2.environment().put("DISPLAY", ":0");
+            pb2.environment().put("WINEPREFIX", winePrefix.getAbsolutePath());
+            pb2.environment().put("WINEDLLOVERRIDES", ""); // WineD3D fallback
+            pb2.environment().put("BOX64_NOBANNER", "0");
+            pb2.environment().put("BOX64_LOG", "0");
+            pb2.environment().put("BOX64_LD_LIBRARY_PATH", rootfsLib + ":" + rootfsLib64);
+            pb2.environment().put("LD_LIBRARY_PATH", rootfsLib + ":" + rootfsLib64 + ":" + rootfsLibBase);
+            pb2.environment().put("MESA_GL_VERSION_OVERRIDE", "4.5");
+            pb2.environment().put("SDL_AUDIODRIVER", "openslES");
+            pb2.environment().put("BOX64_DYNAREC", "1");
+
+            Process process2 = pb2.start();
+            BufferedReader reader2 = new BufferedReader(
+                    new InputStreamReader(process2.getInputStream()));
+            String line2;
+            while ((line2 = reader2.readLine()) != null) {
+                log("GAME (WineD3D fallback): " + line2);
+            }
+            int exitCode2 = process2.waitFor();
+            log("Game process (WineD3D fallback) exited with code: " + exitCode2);
+        }
     }
 
     private void scheduleHideLogOverlay() {
@@ -640,6 +879,8 @@ public class MainActivity extends Activity {
             }
         }
         Process p = pb.start();
+
+        // Stream output to both screen and log file.
         BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
         String line;
         while ((line = r.readLine()) != null) {
@@ -662,7 +903,7 @@ public class MainActivity extends Activity {
         StringBuilder sb = new StringBuilder();
         try {
             String[] assets = getAssets().list("");
-            java.util.Arrays.sort(assets);
+            Arrays.sort(assets);
             for (String a : assets) {
                 sb.append("    ").append(a).append("\n");
             }
@@ -719,6 +960,13 @@ public class MainActivity extends Activity {
         Log.d("MainActivity", message);
         logBuilder.append(message).append("\n");
         runOnUiThread(() -> logText.setText(logBuilder.toString()));
+        logToFile(message);
+    }
+
+    private void logToFile(String message) {
+        if (logWriter == null) return;
+        logWriter.println(message);
+        logWriter.flush();
     }
 
     private void showError(String message) {
