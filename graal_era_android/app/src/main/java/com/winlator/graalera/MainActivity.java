@@ -262,7 +262,7 @@ public class MainActivity extends Activity {
                 Process chmodProc = chmod.start();
                 int chmodResult = chmodProc.waitFor();
                 log("chmod 755 result: " + chmodResult);
-            } catch (IOException e) {
+            } catch (IOException | InterruptedException e) {
                 log("chmod failed: " + e.getMessage());
             }
             log("Box64 executable after chmod: " + box64.canExecute());
