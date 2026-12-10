@@ -14,6 +14,7 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.DocumentsContract;
+import android.provider.DocumentFile;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.Gravity;
@@ -89,6 +90,7 @@ public class MainActivity extends Activity {
     private SurfaceView surfaceView;
     private ScrollView logScroll;
     private TextView logText;
+    private FrameLayout container;
     private final StringBuilder logBuilder = new StringBuilder();
     private final CopyOnWriteArrayList<String> crashLogBuffer = new CopyOnWriteArrayList<>();
     private boolean nativeInitialized = false;
@@ -124,7 +126,7 @@ public class MainActivity extends Activity {
         // Keep the screen awake during extraction and gameplay.
         getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
-        FrameLayout container = new FrameLayout(this);
+        container = new FrameLayout(this);
         container.setLayoutParams(new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
@@ -378,6 +380,18 @@ public class MainActivity extends Activity {
         log("Selected game file: " + selectedGameFile.getAbsolutePath());
         hideLauncher();
         startGameThread();
+    }
+
+    private void startGameThread() {
+        new Thread(() -> {
+            try {
+                Thread.sleep(500);
+                runRuntime();
+            } catch (Throwable t) {
+                Log.e("MainActivity", "runRuntime failed", t);
+                showError("Error: " + t.getMessage());
+            }
+        }).start();
     }
 
     private String loadSavedGamePath() {
