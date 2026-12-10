@@ -1,12 +1,19 @@
 package com.winlator.graalera;
 
 import android.app.Activity;
+import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.DocumentsContract;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.Gravity;
@@ -16,6 +23,7 @@ import android.view.SurfaceView;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -26,6 +34,7 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
@@ -41,11 +50,11 @@ import java.util.concurrent.locks.ReentrantLock;
  * MainActivity for GraalOnline Era.
  *
  * Runtime flow:
- *   1. Attach a full-screen SurfaceView (native game window) + scrollable log overlay.
- *   2. Mirror every log line to /storage/emulated/0/GraalEra/launch.log.
- *   3. Handle reset_runtime.txt trigger to wipe and re-extract runtime.
- *   4. Request storage permissions.
- *   5. Check /storage/emulated/0/GraalEra for Era.exe.
+ *   1. Show launcher overlay (pick game file or use saved path).
+ *   2. Attach a full-screen SurfaceView (native game window) + scrollable log overlay.
+ *   3. Mirror every log line to /storage/emulated/0/GraalEra/launch.log.
+ *   4. Handle reset_runtime.txt trigger to wipe and re-extract runtime.
+ *   5. Request storage permissions.
  *   6. First-boot runtime setup:
  *        - extract rootfs (Wine + X11 libs) from assets into filesDir
  *        - dynamically discover wineboot, wine, wine64, wineserver in rootfs
@@ -59,6 +68,7 @@ public class MainActivity extends Activity {
 
     private static final int REQUEST_STORAGE_PERMISSION = 1001;
     private static final int REQUEST_MANAGE_STORAGE = 1002;
+    private static final int REQUEST_PICK_GAME = 1003;
 
     private static final String GAME_DIR_NAME = "GraalEra";
     private static final String GAME_EXE_NAME = "Era.exe";
@@ -73,6 +83,9 @@ public class MainActivity extends Activity {
     private static final int MAX_SEARCH_DEPTH = 5;
     private static final int MAX_TREE_DEPTH = 3;
 
+    private static final String PREFS_NAME = "GraalEraPrefs";
+    private static final String PREFS_GAME_PATH = "selected_game_path";
+
     private SurfaceView surfaceView;
     private ScrollView logScroll;
     private TextView logText;
@@ -86,6 +99,16 @@ public class MainActivity extends Activity {
     // WINEPREFIX initialization guard (prevents duplicate runs).
     private final ReentrantLock winePrefixLock = new ReentrantLock();
     private volatile boolean winePrefixDone = false;
+
+    // Launcher UI
+    private FrameLayout launcherPanel;
+    private TextView gamePathText;
+    private Button playButton;
+    private Button pickGameBtn;
+    private File selectedGameFile;
+
+    // SharedPreferences for persisting selected game path.
+    private SharedPreferences prefs;
 
     static {
         System.loadLibrary("winlator");
@@ -149,6 +172,8 @@ public class MainActivity extends Activity {
             System.exit(1);
         });
 
+        prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+
         log("Graal Era starting...");
 
         surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
@@ -185,40 +210,7 @@ public class MainActivity extends Activity {
         }
 
         // ---------------------------------------------------------------------
-        // Button bar: manual log entry + share launch.log
-        // ---------------------------------------------------------------------
-        FrameLayout buttonBar = new FrameLayout(this);
-        FrameLayout.LayoutParams barParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        barParams.gravity = Gravity.BOTTOM | Gravity.END;
-        barParams.setMargins(12, 8, 12, 12);
-        container.addView(buttonBar, barParams);
-
-        android.widget.LinearLayout btnRow = new android.widget.LinearLayout(this);
-        btnRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
-        btnRow.setGravity(Gravity.END);
-        FrameLayout.LayoutParams rowParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        buttonBar.addView(btnRow, rowParams);
-
-        Button addLogBtn = new Button(this);
-        addLogBtn.setText("Add Log Entry");
-        addLogBtn.setOnClickListener(v -> {
-            String stamp = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss")
-                    .format(new Date());
-            log("User action: Add Log Entry at " + stamp);
-        });
-        btnRow.addView(addLogBtn);
-
-        Button shareLogBtn = new Button(this);
-        shareLogBtn.setText("Share Log");
-        shareLogBtn.setOnClickListener(v -> shareLog());
-        btnRow.addView(shareLogBtn);
-
-        // ---------------------------------------------------------------------
-        // Save Logs button (top-right corner above SurfaceView)
+        // Save Logs button (top-right corner - visible on both launcher and game screens)
         // ---------------------------------------------------------------------
         Button saveLogsBtn = new Button(this);
         saveLogsBtn.setText("Save Logs");
@@ -230,7 +222,10 @@ public class MainActivity extends Activity {
         saveParams.setMargins(0, 8, 12, 0);
         container.addView(saveLogsBtn, saveParams);
 
-        requestStoragePermission();
+        // ---------------------------------------------------------------------
+        // Show launcher overlay instead of immediately starting the game.
+        // ---------------------------------------------------------------------
+        showLauncher();
     }
 
     @Override
@@ -244,89 +239,235 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void requestStoragePermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (!Environment.isExternalStorageManager()) {
-                log("Requesting MANAGE_EXTERNAL_STORAGE permission...");
-                Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
-                intent.setData(Uri.parse("package:" + getPackageName()));
-                startActivityForResult(intent, REQUEST_MANAGE_STORAGE);
-            } else {
-                log("Storage permission already granted.");
-                startGameThread();
+    // ---------------------------------------------------------------------
+    // Launcher overlay
+    // ---------------------------------------------------------------------
+
+    private void showLauncher() {
+        runOnUiThread(() -> {
+            if (launcherPanel != null) {
+                return; // already showing
             }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            if (checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
-                    == PackageManager.PERMISSION_GRANTED
-                    && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                    == PackageManager.PERMISSION_GRANTED) {
-                log("Storage permission already granted.");
-                startGameThread();
-            } else {
-                log("Requesting storage permissions...");
-                requestPermissions(
-                        new String[]{
-                                android.Manifest.permission.READ_EXTERNAL_STORAGE,
-                                android.Manifest.permission.WRITE_EXTERNAL_STORAGE
-                        },
-                        REQUEST_STORAGE_PERMISSION);
+
+            launcherPanel = new FrameLayout(this);
+            FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT);
+            container.addView(launcherPanel, panelParams);
+
+            // Dim background slightly
+            launcherPanel.setBackgroundColor(0xCC000000);
+
+            LinearLayout panel = new LinearLayout(this);
+            panel.setOrientation(LinearLayout.VERTICAL);
+            panel.setGravity(Gravity.CENTER);
+            panel.setPadding(40, 40, 40, 40);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.gravity = Gravity.CENTER;
+            launcherPanel.addView(panel, lp);
+
+            // Title
+            TextView title = new TextView(this);
+            title.setText("GraalOnline Era Launcher");
+            title.setTextSize(24);
+            title.setTextColor(0xFF00FF00);
+            title.setGravity(Gravity.CENTER);
+            title.setPadding(0, 0, 0, 24);
+            panel.addView(title);
+
+            // Game path display
+            gamePathText = new TextView(this);
+            gamePathText.setTextSize(14);
+            gamePathText.setTextColor(0xFFFFFFFF);
+            gamePathText.setGravity(Gravity.CENTER);
+            gamePathText.setPadding(0, 0, 0, 24);
+            panel.addView(gamePathText);
+
+            // Pick Game File button
+            pickGameBtn = new Button(this);
+            pickGameBtn.setText("Pick Game File");
+            pickGameBtn.setOnClickListener(v -> pickGameFile());
+            LinearLayout.LayoutParams btnParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            btnParams.setMargins(0, 12, 0, 0);
+            panel.addView(pickGameBtn, btnParams);
+
+            // Play button
+            playButton = new Button(this);
+            playButton.setText("Play");
+            playButton.setEnabled(false);
+            playButton.setOnClickListener(v -> startGameWithSelectedFile());
+            panel.addView(playButton, btnParams);
+
+            updateGamePathDisplay();
+        });
+    }
+
+    private void hideLauncher() {
+        runOnUiThread(() -> {
+            if (launcherPanel != null) {
+                container.removeView(launcherPanel);
+                launcherPanel = null;
             }
+        });
+    }
+
+    private void updateGamePathDisplay() {
+        if (gamePathText == null) return;
+        String path;
+        if (selectedGameFile != null && selectedGameFile.exists() && selectedGameFile.canRead()) {
+            path = "Selected: " + selectedGameFile.getAbsolutePath()
+                    + "\nExists: yes, Readable: yes";
+            gamePathText.setTextColor(0xFF00FF00);
         } else {
-            log("Storage permission assumed granted (API < 23).");
-            startGameThread();
-        }
-    }
-
-    @Override
-    public void onRequestPermissionsResult(int requestCode,
-                                           String[] permissions,
-                                           int[] grantResults) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQUEST_STORAGE_PERMISSION) {
-            boolean granted = grantResults.length > 0
-                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
-            if (granted) {
-                log("Storage permission granted.");
+            String saved = loadSavedGamePath();
+            if (saved != null) {
+                File f = new File(saved);
+                if (f.exists() && f.canRead()) {
+                    selectedGameFile = f;
+                    path = "Selected: " + f.getAbsolutePath()
+                            + "\nExists: yes, Readable: yes";
+                    gamePathText.setTextColor(0xFF00FF00);
+                } else {
+                    path = "Saved path not found: " + saved
+                            + "\nPlease pick Era.exe again.";
+                    gamePathText.setTextColor(0xFFFF0000);
+                    selectedGameFile = null;
+                }
             } else {
-                log("Storage permission denied. Game files on /sdcard may not be accessible.");
+                // Check default location
+                File defaultExe = new File(
+                        Environment.getExternalStorageDirectory(),
+                        GAME_DIR_NAME + "/" + GAME_EXE_NAME);
+                if (defaultExe.exists() && defaultExe.canRead()) {
+                    selectedGameFile = defaultExe;
+                    path = "Selected: " + defaultExe.getAbsolutePath()
+                            + "\nExists: yes, Readable: yes (default)";
+                    gamePathText.setTextColor(0xFF00FF00);
+                    saveSelectedGamePath(defaultExe.getAbsolutePath());
+                } else {
+                    path = "No game file selected";
+                    gamePathText.setTextColor(0xFFFF0000);
+                    selectedGameFile = null;
+                }
             }
-            startGameThread();
+        }
+        gamePathText.setText(path);
+        if (playButton != null) {
+            playButton.setEnabled(selectedGameFile != null);
         }
     }
 
-    @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQUEST_MANAGE_STORAGE) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
-                    && Environment.isExternalStorageManager()) {
-                log("MANAGE_EXTERNAL_STORAGE granted.");
-            } else {
-                log("MANAGE_EXTERNAL_STORAGE not granted.");
-            }
-            startGameThread();
-        }
+    private void pickGameFile() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_TITLE, GAME_EXE_NAME);
+        startActivityForResult(intent, REQUEST_PICK_GAME);
     }
 
-    @Override
-    protected void onResume() {
-        super.onResume();
-        // Re-check the game directory on resume so the user can add Era.exe
-        // to /storage/emulated/0/GraalEra and the app picks it up without
-        // restarting.
+    private void startGameWithSelectedFile() {
+        if (selectedGameFile == null || !selectedGameFile.exists() || !selectedGameFile.canRead()) {
+            showError("Please select a valid Era.exe first.");
+            return;
+        }
+        saveSelectedGamePath(selectedGameFile.getAbsolutePath());
+        log("Selected game file: " + selectedGameFile.getAbsolutePath());
+        hideLauncher();
         startGameThread();
     }
 
-    private void startGameThread() {
-        new Thread(() -> {
-            try {
-                Thread.sleep(500);
-                runRuntime();
-            } catch (Throwable t) {
-                Log.e("MainActivity", "runRuntime failed", t);
-                showError("Error: " + t.getMessage());
+    private String loadSavedGamePath() {
+        return prefs.getString(PREFS_GAME_PATH, null);
+    }
+
+    private void saveSelectedGamePath(String path) {
+        prefs.edit().putString(PREFS_GAME_PATH, path).apply();
+    }
+
+    /**
+     * Resolve a content:// or file:// Uri to a real filesystem path.
+     * If direct resolution fails, copies the content to the app's private
+     * files dir and returns that path.
+     */
+    private String resolveUriToPath(Uri uri) {
+        if (uri == null) return null;
+
+        // 1) file:// scheme - direct path
+        if ("file".equals(uri.getScheme())) {
+            String path = uri.getPath();
+            if (path != null) return path;
+        }
+
+        // 2) Try DocumentsContract document ID (tree/document URIs)
+        if (DocumentsContract.isDocumentUri(this, uri)) {
+            String docId = DocumentsContract.getDocumentId(uri);
+            if (docId != null) {
+                // docId often looks like "root:..." or "primary:..."
+                // Try to resolve via DocumentFile
+                android.provider.DocumentFile docFile =
+                        android.provider.DocumentFile.fromSingleUri(this, uri);
+                if (docFile != null && docFile.getName() != null) {
+                    // Try to copy to a stable location
+                    String copied = copyUriToStableFile(uri, docFile.getName());
+                    if (copied != null) return copied;
+                }
             }
-        }).start();
+        }
+
+        // 3) Try ContentResolver _DATA column
+        ContentResolver resolver = getContentResolver();
+        Cursor cursor = null;
+        try {
+            cursor = resolver.query(uri,
+                    new String[]{android.provider.MediaStore.MediaColumns.DATA},
+                    null, null, null);
+            if (cursor != null && cursor.moveToFirst()) {
+                int idx = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns.DATA);
+                if (idx >= 0) {
+                    String data = cursor.getString(idx);
+                    if (data != null) return data;
+                }
+            }
+        } catch (Exception e) {
+            log("ContentResolver query failed: " + e.getMessage());
+        } finally {
+            if (cursor != null) cursor.close();
+        }
+
+        // 4) Fallback: copy content to stable file
+        String name = uri.getLastPathSegment();
+        if (name == null) name = "Era.exe";
+        return copyUriToStableFile(uri, name);
+    }
+
+    private String copyUriToStableFile(Uri uri, String preferredName) {
+        try {
+            File destDir = new File(Environment.getExternalStorageDirectory(), GAME_DIR_NAME);
+            if (!destDir.exists()) {
+                destDir.mkdirs();
+            }
+            File dest = new File(destDir, preferredName);
+            InputStream in = getContentResolver().openInputStream(uri);
+            if (in == null) return null;
+            try (FileOutputStream out = new FileOutputStream(dest)) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                }
+            }
+            in.close();
+            dest.setReadable(true, false);
+            log("Copied selected game to: " + dest.getAbsolutePath());
+            return dest.getAbsolutePath();
+        } catch (IOException e) {
+            log("Failed to copy selected game file: " + e.getMessage());
+            return null;
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -334,7 +475,15 @@ public class MainActivity extends Activity {
     // ---------------------------------------------------------------------
 
     private void runRuntime() throws Exception {
-        File gameDir = getGameDir();
+        // Use the selected game file (from launcher) instead of hardcoded path.
+        File exe = selectedGameFile;
+        if (exe == null || !exe.exists()) {
+            // Fall back to default location
+            exe = new File(
+                    Environment.getExternalStorageDirectory(),
+                    GAME_DIR_NAME + "/" + GAME_EXE_NAME);
+        }
+        File gameDir = exe.getParentFile();
 
         // Reset trigger: wipe runtime files if reset_runtime.txt exists.
         File resetTrigger = new File(gameDir, RESET_TRIGGER_NAME);
@@ -355,7 +504,6 @@ public class MainActivity extends Activity {
             return;
         }
 
-        File exe = new File(gameDir, GAME_EXE_NAME);
         if (!exe.exists()) {
             showError(GAME_EXE_NAME + " not found in:\n" + gameDir.getAbsolutePath());
             return;
@@ -891,25 +1039,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private File getGameDir() {
-        // Always use /storage/emulated/0/GraalEra as the game directory.
-        // Never fall back to the app's internal/external files dir for game files.
-        File gameDir = new File(Environment.getExternalStorageDirectory(), GAME_DIR_NAME);
-
-        if (!gameDir.exists()) {
-            boolean created = gameDir.mkdirs();
-            log("Created game directory: " + gameDir.getAbsolutePath()
-                    + " (mkdirs=" + created + ")");
-        }
-
-        File exe = new File(gameDir, GAME_EXE_NAME);
-        log("Game directory: " + gameDir.getAbsolutePath());
-        log(GAME_EXE_NAME + " present: " + exe.exists()
-                + " (" + exe.getAbsolutePath() + ")");
-
-        return gameDir;
-    }
-
     private File prepareBox64FromJniLibs() {
         String nativeLibDir = getApplicationInfo().nativeLibraryDir;
         File box64 = new File(nativeLibDir, "libbox64.so");
@@ -1183,4 +1312,103 @@ public class MainActivity extends Activity {
     }
 
     private native void initializeEmulator(Object surface);
+
+    // ---------------------------------------------------------------------
+    // Permission & ActivityResult handling (with launcher support)
+    // ---------------------------------------------------------------------
+
+    private void requestStoragePermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (!Environment.isExternalStorageManager()) {
+                log("Requesting MANAGE_EXTERNAL_STORAGE permission...");
+                Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+                intent.setData(Uri.parse("package:" + getPackageName()));
+                startActivityForResult(intent, REQUEST_MANAGE_STORAGE);
+            } else {
+                log("Storage permission already granted.");
+                updateGamePathDisplay();
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            if (checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                    == PackageManager.PERMISSION_GRANTED
+                    && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    == PackageManager.PERMISSION_GRANTED) {
+                log("Storage permission already granted.");
+                updateGamePathDisplay();
+            } else {
+                log("Requesting storage permissions...");
+                requestPermissions(
+                        new String[]{
+                                android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                                android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+                        },
+                        REQUEST_STORAGE_PERMISSION);
+            }
+        } else {
+            log("Storage permission assumed granted (API < 23).");
+            updateGamePathDisplay();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode,
+                                           String[] permissions,
+                                           int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_STORAGE_PERMISSION) {
+            boolean granted = grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (granted) {
+                log("Storage permission granted.");
+            } else {
+                log("Storage permission denied. Game files on /sdcard may not be accessible.");
+            }
+            updateGamePathDisplay();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_MANAGE_STORAGE) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                    && Environment.isExternalStorageManager()) {
+                log("MANAGE_EXTERNAL_STORAGE granted.");
+            } else {
+                log("MANAGE_EXTERNAL_STORAGE not granted.");
+            }
+            updateGamePathDisplay();
+        } else if (requestCode == REQUEST_PICK_GAME) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                Uri uri = data.getData();
+                log("Picked game file Uri: " + uri.toString());
+                String path = resolveUriToPath(uri);
+                if (path != null) {
+                    File f = new File(path);
+                    if (f.exists() && f.canRead()) {
+                        selectedGameFile = f;
+                        saveSelectedGamePath(path);
+                        log("Selected game file: " + path);
+                    } else {
+                        log("Resolved path is not readable: " + path);
+                        selectedGameFile = null;
+                    }
+                } else {
+                    log("Failed to resolve Uri to path: " + uri);
+                    selectedGameFile = null;
+                }
+            } else {
+                log("Game file picker cancelled.");
+            }
+            updateGamePathDisplay();
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // Refresh launcher display on resume (user may have picked a file).
+        updateGamePathDisplay();
+        // Do NOT auto-start game here - user must tap Play.
+    }
 }
