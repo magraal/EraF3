@@ -1,8 +1,14 @@
 package com.winlator.graalera;
 
 import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -10,9 +16,11 @@ import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
-
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 
 /**
@@ -20,15 +28,24 @@ import java.io.InputStreamReader;
  *
  * On startup it:
  *   1. Attaches a full-screen SurfaceView (native window for game rendering).
- *   2. Checks the game folder on Android storage (/sdcard/GraalEra, then the app's
- *      external files directory) for Era.exe and data files.
- *   3. If the game files are missing, shows the exact folder path on screen.
- *   4. If they are present, launches the game immediately and streams live
- *      stdout/stderr launch logs on screen.
+ *   2. Requests storage permissions if not yet granted.
+ *   3. Checks /sdcard/GraalEra (then the app's external files dir) for Era.exe.
+ *   4. If missing, shows the exact folder path on screen.
+ *   5. If present, copies Box64 (bundled in assets) into the app's private
+ *      executable directory and launches Era.exe through Box64 -- never by
+ *      exec'ing the Windows PE directly from /sdcard (which is mounted noexec).
+ *   6. Streams live stdout/stderr launch logs on screen.
  *
  * The static "Graal Era Running" placeholder screen has been removed entirely.
  */
 public class MainActivity extends Activity {
+    private static final int REQUEST_STORAGE_PERMISSION = 1001;
+    private static final int REQUEST_MANAGE_STORAGE = 1002;
+
+    private static final String GAME_DIR_NAME = "GraalEra";
+    private static final String BOX64_ASSET = "box64/box64-0.4.4.tzst";
+    private static final String BOX64_COPY_NAME = "box64";
+
     static {
         System.loadLibrary("winlator");
         System.loadLibrary("main_hook");
@@ -98,10 +115,76 @@ public class MainActivity extends Activity {
             initializeNativeWindow(surfaceView.getHolder().getSurface());
         }
 
-        // Start the game on a background thread once the surface is ready.
+        // Request storage permissions, then start the game.
+        requestStoragePermission();
+    }
+
+    private void requestStoragePermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // Android 11+: need MANAGE_EXTERNAL_STORAGE for broad access.
+            if (!Environment.isExternalStorageManager()) {
+                log("Requesting MANAGE_EXTERNAL_STORAGE permission...");
+                Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+                intent.setData(Uri.parse("package:" + getPackageName()));
+                startActivityForResult(intent, REQUEST_MANAGE_STORAGE);
+            } else {
+                log("Storage permission already granted.");
+                startGameThread();
+            }
+        } else {
+            if (checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                    == PackageManager.PERMISSION_GRANTED
+                    && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    == PackageManager.PERMISSION_GRANTED) {
+                log("Storage permission already granted.");
+                startGameThread();
+            } else {
+                log("Requesting storage permissions...");
+                requestPermissions(
+                        new String[]{
+                                android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                                android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+                        },
+                        REQUEST_STORAGE_PERMISSION);
+            }
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode,
+                                           String[] permissions,
+                                           int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_STORAGE_PERMISSION) {
+            boolean granted = grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (granted) {
+                log("Storage permission granted.");
+                startGameThread();
+            } else {
+                log("Storage permission denied. Game files on /sdcard may not be accessible.");
+                startGameThread();
+            }
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_MANAGE_STORAGE) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                    && Environment.isExternalStorageManager()) {
+                log("MANAGE_EXTERNAL_STORAGE granted.");
+            } else {
+                log("MANAGE_EXTERNAL_STORAGE not granted.");
+            }
+            startGameThread();
+        }
+    }
+
+    private void startGameThread() {
         new Thread(() -> {
             try {
-                // Give the surface a moment to initialize.
                 Thread.sleep(500);
                 startGame();
             } catch (Throwable t) {
@@ -136,7 +219,7 @@ public class MainActivity extends Activity {
      * app's external files directory.
      */
     private File getGameDir() {
-        File sdcardGraalEra = new File(Environment.getExternalStorageDirectory(), "GraalEra");
+        File sdcardGraalEra = new File(Environment.getExternalStorageDirectory(), GAME_DIR_NAME);
         File appExternal = getExternalFilesDir(null);
 
         log("Checking /sdcard/GraalEra: " + sdcardGraalEra.getAbsolutePath() +
@@ -150,8 +233,35 @@ public class MainActivity extends Activity {
         if (appExternal != null && appExternal.exists()) {
             return appExternal;
         }
-        // Default to /sdcard/GraalEra so the user knows where to paste files.
         return sdcardGraalEra;
+    }
+
+    /**
+     * Copies the Box64 runtime from assets into the app's private executable
+     * directory so it can be executed (not from /sdcard which is mounted noexec).
+     */
+    private File prepareBox64() throws IOException {
+        File privateDir = getDir("native", Context.MODE_PRIVATE);
+        File box64Exe = new File(privateDir, BOX64_COPY_NAME);
+
+        if (!box64Exe.exists() || box64Exe.length() == 0) {
+            log("Extracting Box64 from assets to: " + box64Exe.getAbsolutePath());
+            try (InputStream in = getAssets().open(BOX64_ASSET);
+                 FileOutputStream out = new FileOutputStream(box64Exe)) {
+                byte[] buffer = new byte[8192];
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, read);
+                }
+            }
+            // Make it executable (private app dir is not mounted noexec).
+            box64Exe.setExecutable(true, false);
+            log("Box64 extracted and made executable.");
+        } else {
+            log("Box64 already present at: " + box64Exe.getAbsolutePath());
+        }
+
+        return box64Exe;
     }
 
     private void startGame() throws Exception {
@@ -174,11 +284,31 @@ public class MainActivity extends Activity {
         }
 
         log("Found Era.exe: " + exe.getAbsolutePath());
-        log("Launching game...");
 
-        ProcessBuilder pb = new ProcessBuilder(exe.getAbsolutePath());
+        // Prepare Box64 runtime from assets into app-private executable dir.
+        File box64;
+        try {
+            box64 = prepareBox64();
+        } catch (IOException e) {
+            log("Failed to extract Box64: " + e.getMessage());
+            runOnUiThread(() -> logText.setText(
+                "Box64 runtime missing from app assets.\n" +
+                "Cannot launch Windows game without Box64."));
+            return;
+        }
+
+        log("Launching Era.exe through Box64...");
+        log("Box64: " + box64.getAbsolutePath());
+
+        ProcessBuilder pb = new ProcessBuilder(
+                box64.getAbsolutePath(),
+                exe.getAbsolutePath()
+        );
         pb.directory(exe.getParentFile());
         pb.redirectErrorStream(true);
+
+        // Pass through common Box64 environment hints.
+        pb.environment().put("BOX64_LOG", "1");
 
         Process process = pb.start();
         BufferedReader reader = new BufferedReader(
