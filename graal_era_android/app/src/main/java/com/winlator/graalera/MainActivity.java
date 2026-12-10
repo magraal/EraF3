@@ -256,7 +256,7 @@ public class MainActivity extends Activity {
             launchGame(box64, rootfsDir, winePrefix, exe);
         } catch (Throwable t) {
             Log.e("MainActivity", "Runtime error", t);
-            String stackTrace = Log.getStackTraceString(t);
+            String stackTrace = android.util.Log.getStackTraceString(t);
             showError("Runtime error:\n" + t.getMessage() + "\n\n" + stackTrace);
             log("Stack trace:\n" + stackTrace);
         }
