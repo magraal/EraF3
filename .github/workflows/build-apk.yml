@@ -19,13 +19,23 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      # The android-actions/setup-android action is NOT used because it runs
+      # `sdkmanager tools`, and the legacy "tools" package has been removed from
+      # the Android SDK repository, causing the step to fail with
+      # "Failed to find package 'tools'". Instead we configure the pre-installed
+      # SDK on the runner directly.
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        run: |
+          SDK_ROOT="/usr/local/lib/android/sdk"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
 
       - name: Install Android SDK platform 34, build tools, NDK and CMake
         run: |
           set -e
-          sdkmanager --licenses > /dev/null 2>&1 || true
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
           sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;25.2.9519653" "cmake;3.22.1"
 
       - name: Make gradlew executable
