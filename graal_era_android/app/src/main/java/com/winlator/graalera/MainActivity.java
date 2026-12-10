@@ -69,6 +69,7 @@ public class MainActivity extends Activity {
     private static final int REQUEST_STORAGE_PERMISSION = 1001;
     private static final int REQUEST_MANAGE_STORAGE = 1002;
     private static final int REQUEST_PICK_GAME = 1003;
+    private static final int REQUEST_PICK_FOLDER = 1004;
 
     private static final String GAME_DIR_NAME = "GraalEra";
     private static final String GAME_EXE_NAME = "Era.exe";
@@ -85,6 +86,7 @@ public class MainActivity extends Activity {
 
     private static final String PREFS_NAME = "GraalEraPrefs";
     private static final String PREFS_GAME_PATH = "selected_game_path";
+    private static final String PREFS_GAME_DIR = "selected_game_dir";
 
     private SurfaceView surfaceView;
     private ScrollView logScroll;
@@ -105,8 +107,8 @@ public class MainActivity extends Activity {
     private FrameLayout launcherPanel;
     private TextView gamePathText;
     private Button playButton;
-    private Button pickGameBtn;
     private File selectedGameFile;
+    private File selectedGameDir;
 
     // SharedPreferences for persisting selected game path.
     private SharedPreferences prefs;
@@ -286,15 +288,21 @@ public class MainActivity extends Activity {
             gamePathText.setPadding(0, 0, 0, 24);
             panel.addView(gamePathText);
 
-            // Pick Game File button
-            pickGameBtn = new Button(this);
-            pickGameBtn.setText("Pick Game File");
-            pickGameBtn.setOnClickListener(v -> pickGameFile());
+            // Pick Game Folder button (ACTION_OPEN_DOCUMENT_TREE)
+            Button pickFolderBtn = new Button(this);
+            pickFolderBtn.setText("Pick Game Folder");
+            pickFolderBtn.setOnClickListener(v -> pickGameFolder());
             LinearLayout.LayoutParams btnParams = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             btnParams.setMargins(0, 12, 0, 0);
-            panel.addView(pickGameBtn, btnParams);
+            panel.addView(pickFolderBtn, btnParams);
+
+            // Pick Era.exe button (ACTION_OPEN_DOCUMENT, */*)
+            Button pickExeBtn = new Button(this);
+            pickExeBtn.setText("Pick Era.exe");
+            pickExeBtn.setOnClickListener(v -> pickEraExe());
+            panel.addView(pickExeBtn, btnParams);
 
             // Play button
             playButton = new Button(this);
@@ -324,20 +332,38 @@ public class MainActivity extends Activity {
                     + "\nExists: yes, Readable: yes";
             gamePathText.setTextColor(0xFF00FF00);
         } else {
+            selectedGameFile = null;
             String saved = loadSavedGamePath();
+            File restored = null;
             if (saved != null) {
                 File f = new File(saved);
                 if (f.exists() && f.canRead()) {
-                    selectedGameFile = f;
-                    path = "Selected: " + f.getAbsolutePath()
-                            + "\nExists: yes, Readable: yes";
-                    gamePathText.setTextColor(0xFF00FF00);
-                } else {
-                    path = "Saved path not found: " + saved
-                            + "\nPlease pick Era.exe again.";
-                    gamePathText.setTextColor(0xFFFF0000);
-                    selectedGameFile = null;
+                    restored = f;
                 }
+            }
+            if (restored == null) {
+                // Saved exe path is stale; try the saved game dir.
+                String savedDir = loadSavedGameDir();
+                if (savedDir != null) {
+                    File dirFile = new File(savedDir);
+                    File exe = findEraExeInGameDir(dirFile);
+                    if (exe != null && exe.canRead()) {
+                        restored = exe;
+                        saveSelectedGamePath(exe.getAbsolutePath());
+                    }
+                }
+            }
+            if (restored != null) {
+                selectedGameFile = restored;
+                selectedGameDir = restored.getParentFile();
+                path = "Selected: " + restored.getAbsolutePath()
+                        + "\nExists: yes, Readable: yes";
+                gamePathText.setTextColor(0xFF00FF00);
+            } else if (saved != null) {
+                path = "Saved path not found: " + saved
+                        + "\nPlease pick Era.exe again.";
+                gamePathText.setTextColor(0xFFFF0000);
+                selectedGameFile = null;
             } else {
                 // Check default location
                 File defaultExe = new File(
@@ -345,10 +371,12 @@ public class MainActivity extends Activity {
                         GAME_DIR_NAME + "/" + GAME_EXE_NAME);
                 if (defaultExe.exists() && defaultExe.canRead()) {
                     selectedGameFile = defaultExe;
+                    selectedGameDir = defaultExe.getParentFile();
                     path = "Selected: " + defaultExe.getAbsolutePath()
                             + "\nExists: yes, Readable: yes (default)";
                     gamePathText.setTextColor(0xFF00FF00);
                     saveSelectedGamePath(defaultExe.getAbsolutePath());
+                    saveSelectedGameDir(defaultExe.getParentFile().getAbsolutePath());
                 } else {
                     path = "No game file selected";
                     gamePathText.setTextColor(0xFFFF0000);
@@ -362,7 +390,23 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void pickGameFile() {
+    /**
+     * Launch a directory picker so the user can select the game folder
+     * (e.g. /storage/emulated/0/GraalEra) containing Era.exe.
+     */
+    private void pickGameFolder() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        startActivityForResult(intent, REQUEST_PICK_FOLDER);
+    }
+
+    /**
+     * Launch a file picker so the user can select Era.exe directly.
+     * Uses */* (never .zip filters) so .exe files are not filtered out.
+     */
+    private void pickEraExe() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
@@ -376,7 +420,15 @@ public class MainActivity extends Activity {
             return;
         }
         saveSelectedGamePath(selectedGameFile.getAbsolutePath());
+        if (selectedGameDir != null) {
+            saveSelectedGameDir(selectedGameDir.getAbsolutePath());
+        } else {
+            saveSelectedGameDir(selectedGameFile.getParentFile().getAbsolutePath());
+        }
         log("Selected game file: " + selectedGameFile.getAbsolutePath());
+        log("Selected game dir: " + (selectedGameDir != null
+                ? selectedGameDir.getAbsolutePath()
+                : selectedGameFile.getParentFile().getAbsolutePath()));
         hideLauncher();
         startGameThread();
     }
@@ -401,45 +453,76 @@ public class MainActivity extends Activity {
         prefs.edit().putString(PREFS_GAME_PATH, path).apply();
     }
 
+    private String loadSavedGameDir() {
+        return prefs.getString(PREFS_GAME_DIR, null);
+    }
+
+    private void saveSelectedGameDir(String path) {
+        prefs.edit().putString(PREFS_GAME_DIR, path).apply();
+    }
+
     /**
-     * Resolve a content:// or file:// Uri to a real filesystem path.
-     * If direct resolution fails, copies the content to the app's private
-     * files dir and returns that path.
+     * Map a DocumentsContract document id (e.g. "primary:GraalEra" or
+     * "primary:GraalEra/Era.exe") to a real filesystem path under
+     * /storage/emulated/0. Returns null for volumes we cannot map.
      */
-    private String resolveUriToPath(Uri uri) {
+    private String documentIdToRealPath(String docId) {
+        if (docId == null) return null;
+        int colon = docId.indexOf(':');
+        if (colon < 0) return null;
+        String volume = docId.substring(0, colon);
+        String rest = docId.substring(colon + 1);
+        if (!"primary".equals(volume)) {
+            // Non-primary volumes (SD card etc.) cannot be mapped generically here.
+            return null;
+        }
+        String base = Environment.getExternalStorageDirectory().getAbsolutePath();
+        if (rest.isEmpty()) {
+            return base;
+        }
+        return base + File.separator + rest;
+    }
+
+    /**
+     * Resolve a picked Uri to a real filesystem path when possible:
+     * file:// URIs, primary-storage document ids, and the _DATA column.
+     * Returns null if Android only exposes a content stream.
+     */
+    private String uriToRealPath(Uri uri) {
         if (uri == null) return null;
 
-        // 1) file:// scheme - direct path
         if ("file".equals(uri.getScheme())) {
             String path = uri.getPath();
             if (path != null) return path;
         }
 
-        // 2) Try DocumentsContract document ID (tree/document URIs)
-        if (DocumentsContract.isDocumentUri(this, uri)) {
-            String docId = DocumentsContract.getDocumentId(uri);
-            if (docId != null) {
-                // docId often looks like "root:..." or "primary:..."
-                // Extract the filename from the docId for copying
-                String[] parts = docId.split(":");
-                String docName = parts.length > 1 ? parts[parts.length - 1] : docId;
-                String copied = copyUriToStableFile(uri, docName);
-                if (copied != null) return copied;
+        // Tree or document URIs carry ids like "primary:GraalEra/Era.exe".
+        String docId = null;
+        try {
+            if (DocumentsContract.isTreeUri(uri)) {
+                docId = DocumentsContract.getTreeDocumentId(uri);
+            } else if (DocumentsContract.isDocumentUri(this, uri)) {
+                docId = DocumentsContract.getDocumentId(uri);
             }
+        } catch (Exception e) {
+            log("Document id lookup failed: " + e.getMessage());
+        }
+        if (docId != null) {
+            String real = documentIdToRealPath(docId);
+            if (real != null) return real;
         }
 
-        // 3) Try ContentResolver _DATA column
-        ContentResolver resolver = getContentResolver();
+        // Fall back to the _DATA column when available.
         Cursor cursor = null;
         try {
-            cursor = resolver.query(uri,
+            cursor = getContentResolver().query(uri,
                     new String[]{android.provider.MediaStore.MediaColumns.DATA},
                     null, null, null);
             if (cursor != null && cursor.moveToFirst()) {
                 int idx = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns.DATA);
                 if (idx >= 0) {
                     String data = cursor.getString(idx);
-                    if (data != null) return data;
+                    if (data != null && !data.isEmpty()) return data;
                 }
             }
         } catch (Exception e) {
@@ -447,11 +530,110 @@ public class MainActivity extends Activity {
         } finally {
             if (cursor != null) cursor.close();
         }
+        return null;
+    }
 
-        // 4) Fallback: copy content to stable file
-        String name = uri.getLastPathSegment();
-        if (name == null) name = "Era.exe";
-        return copyUriToStableFile(uri, name);
+    /**
+     * Search the picked folder (and one level deep) for Era.exe.
+     */
+    private File findEraExeInGameDir(File gameDir) {
+        if (gameDir == null || !gameDir.exists() || !gameDir.isDirectory()) return null;
+        File direct = new File(gameDir, GAME_EXE_NAME);
+        if (direct.exists() && direct.isFile()) return direct;
+        File[] children = gameDir.listFiles();
+        if (children != null) {
+            for (File child : children) {
+                if (child.isDirectory()) {
+                    File nested = new File(child, GAME_EXE_NAME);
+                    if (nested.exists() && nested.isFile()) return nested;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Handle an ACTION_OPEN_DOCUMENT_TREE result: persist the permission,
+     * resolve to a real path, locate Era.exe inside it, and store both the
+     * game dir and the exe path.
+     */
+    private void handlePickedFolder(Uri uri) {
+        try {
+            getContentResolver().takePersistableUriPermission(uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        } catch (Exception e) {
+            log("takePersistableUriPermission failed: " + e.getMessage());
+        }
+        String real = uriToRealPath(uri);
+        if (real == null) {
+            log("Could not resolve picked folder to a real path: " + uri);
+            showError("Could not resolve the picked folder to a real path.");
+            return;
+        }
+        File folder = new File(real);
+        log("Picked game folder: " + folder.getAbsolutePath());
+        if (!folder.exists() || !folder.isDirectory()) {
+            log("Picked folder does not exist or is not a directory: " + real);
+            showError("Picked folder not found:\n" + real);
+            return;
+        }
+        File exe = findEraExeInGameDir(folder);
+        if (exe == null) {
+            log(GAME_EXE_NAME + " not found in picked folder: " + real);
+            showError(GAME_EXE_NAME + " not found in:\n" + real
+                    + "\n\nPick the folder that contains " + GAME_EXE_NAME + ".");
+            return;
+        }
+        selectedGameDir = exe.getParentFile();
+        selectedGameFile = exe;
+        saveSelectedGameDir(selectedGameDir.getAbsolutePath());
+        saveSelectedGamePath(exe.getAbsolutePath());
+        log("Resolved game dir: " + selectedGameDir.getAbsolutePath());
+        log("Resolved Era.exe: " + exe.getAbsolutePath());
+    }
+
+    /**
+     * Handle an ACTION_OPEN_DOCUMENT result for Era.exe directly: resolve
+     * to a real path when possible; otherwise copy Era.exe into
+     * /storage/emulated/0/GraalEra/ and use that as the game dir.
+     */
+    private void handlePickedExe(Uri uri) {
+        String real = uriToRealPath(uri);
+        if (real != null) {
+            File f = new File(real);
+            if (f.exists() && f.canRead()) {
+                selectedGameFile = f;
+                selectedGameDir = f.getParentFile();
+                saveSelectedGamePath(real);
+                if (selectedGameDir != null) {
+                    saveSelectedGameDir(selectedGameDir.getAbsolutePath());
+                }
+                log("Resolved Era.exe: " + real);
+                log("Resolved game dir: "
+                        + (selectedGameDir != null ? selectedGameDir.getAbsolutePath() : "?"));
+                return;
+            }
+            log("Resolved path not readable: " + real);
+        }
+        // Content-stream only: copy Era.exe into /storage/emulated/0/GraalEra/.
+        String copied = copyUriToStableFile(uri, GAME_EXE_NAME);
+        if (copied != null) {
+            File f = new File(copied);
+            selectedGameFile = f;
+            selectedGameDir = f.getParentFile();
+            saveSelectedGamePath(copied);
+            if (selectedGameDir != null) {
+                saveSelectedGameDir(selectedGameDir.getAbsolutePath());
+            }
+            log("Copied Era.exe to: " + copied);
+            log("Resolved game dir: " + selectedGameDir.getAbsolutePath());
+        } else {
+            log("Failed to copy selected Era.exe: " + uri);
+            showError("Could not read the selected " + GAME_EXE_NAME + ".");
+            selectedGameFile = null;
+            selectedGameDir = null;
+        }
     }
 
     private String copyUriToStableFile(Uri uri, String preferredName) {
@@ -1391,24 +1573,19 @@ public class MainActivity extends Activity {
         } else if (requestCode == REQUEST_PICK_GAME) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                 Uri uri = data.getData();
-                log("Picked game file Uri: " + uri.toString());
-                String path = resolveUriToPath(uri);
-                if (path != null) {
-                    File f = new File(path);
-                    if (f.exists() && f.canRead()) {
-                        selectedGameFile = f;
-                        saveSelectedGamePath(path);
-                        log("Selected game file: " + path);
-                    } else {
-                        log("Resolved path is not readable: " + path);
-                        selectedGameFile = null;
-                    }
-                } else {
-                    log("Failed to resolve Uri to path: " + uri);
-                    selectedGameFile = null;
-                }
+                log("Picked Era.exe Uri: " + uri.toString());
+                handlePickedExe(uri);
             } else {
-                log("Game file picker cancelled.");
+                log("Era.exe picker cancelled.");
+            }
+            updateGamePathDisplay();
+        } else if (requestCode == REQUEST_PICK_FOLDER) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                Uri uri = data.getData();
+                log("Picked game folder Uri: " + uri.toString());
+                handlePickedFolder(uri);
+            } else {
+                log("Game folder picker cancelled.");
             }
             updateGamePathDisplay();
         }
