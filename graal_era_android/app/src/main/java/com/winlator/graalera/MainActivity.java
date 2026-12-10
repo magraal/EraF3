@@ -285,7 +285,8 @@ public class MainActivity extends Activity {
         // Verify asset exists and log its size.
         if (!assetExists(ROOTFS_ASSET)) {
             throw new IOException("Missing asset " + ROOTFS_ASSET
-                    + " (the CI workflow converts rootfs.tzst -> rootfs.tar.gz)");
+                    + "\nAvailable assets in getAssets():\n" + listAvailableAssets()
+                    + "(the CI workflow converts rootfs.tzst -> rootfs.tar.gz)");
         }
 
         try {
@@ -655,6 +656,20 @@ public class MainActivity extends Activity {
         } catch (IOException e) {
             return false;
         }
+    }
+
+    private String listAvailableAssets() {
+        StringBuilder sb = new StringBuilder();
+        try {
+            String[] assets = getAssets().list("");
+            java.util.Arrays.sort(assets);
+            for (String a : assets) {
+                sb.append("    ").append(a).append("\n");
+            }
+        } catch (IOException e) {
+            sb.append("    (could not list assets: ").append(e.getMessage()).append(")\n");
+        }
+        return sb.toString();
     }
 
     private void copyDll(File srcDir, String dll, File destDir) {

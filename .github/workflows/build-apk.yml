@@ -19,6 +19,10 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Install zstd for .tzst -> .tar.gz conversion
+        run: |
+          sudo apt-get update -y && sudo apt-get install -y zstd
+
       # The android-actions/setup-android action is NOT used because it runs
       # `sdkmanager tools`, and the legacy "tools" package has been removed from
       # the Android SDK repository, causing the step to fail with
@@ -38,7 +42,7 @@ jobs:
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
           sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;25.2.9519653" "cmake;3.22.1"
 
-      - name: Verify runtime components
+      - name: Verify committed runtime components exist
         run: |
           set -e
           # libbox64.so must be present in jniLibs for arm64-v8a.
@@ -60,23 +64,48 @@ jobs:
           fi
           echo "DXVK present."
 
-      # Convert the committed .tzst (zstd tar) runtime archives into .tar.gz
+      # Convert every committed .tzst (zstd tar) archive into .tar.gz
       # so the app can extract them with plain Java (GZIPInputStream + tar).
-      - name: Convert runtime archives to .tar.gz for Java extraction
+      # .tzst files are removed after conversion so they are not bundled
+      # into the APK (which would double its size).
+      - name: Convert all runtime archives to .tar.gz for Java extraction
         run: |
           set -e
-          cd graal_era_android/app/src/main/assets
-          echo "Converting rootfs.tzst -> rootfs.tar.gz ..."
-          zstd -dc rootfs.tzst | gzip > rootfs.tar.gz
-          echo "Converting dxvk-2.4.1.tzst -> dxvk.tar.gz ..."
-          zstd -dc dxwrapper/dxvk-2.4.1.tzst | gzip > dxvk.tar.gz
-          ls -lh rootfs.tar.gz dxvk.tar.gz
+          ASSETS_DIR="graal_era_android/app/src/main/assets"
+          echo "Converting all .tzst archives in $ASSETS_DIR ..."
+          find "$ASSETS_DIR" -name '*.tzst' -type f | while read -r tzst; do
+            gz="${tzst%.tzst}.tar.gz"
+            echo "Converting $tzst -> $gz ..."
+            zstd -dc "$tzst" | gzip > "$gz"
+            rm "$tzst"
+            echo "  OK: $gz ($(ls -lh "$gz" | awk '{print $5}'))"
+          done
+
+      - name: Strictly verify converted runtime archives are non-empty
+        run: |
+          set -e
+          ASSETS_DIR="graal_era_android/app/src/main/assets"
+          echo "Assets directory contents:"
+          ls -lh "$ASSETS_DIR"
+          test -s "$ASSETS_DIR/rootfs.tar.gz" || { echo "::error::rootfs.tar.gz missing or empty"; exit 1; }
+          echo "rootfs.tar.gz verified non-empty."
+          test -s "$ASSETS_DIR/dxwrapper/dxvk.tar.gz" || { echo "::error::dxvk.tar.gz missing or empty"; exit 1; }
+          echo "dxvk.tar.gz verified non-empty."
 
       - name: Make gradlew executable
         run: cd graal_era_android && chmod +x ./gradlew
 
       - name: Build Debug APK
         run: cd graal_era_android && ./gradlew assembleDebug --no-daemon
+
+      - name: Inspect built APK for bundled assets
+        run: |
+          set -e
+          APK="graal_era_android/app/build/outputs/apk/debug/app-debug.apk"
+          echo "APK contents (assets/):"
+          unzip -l "$APK" | grep 'assets/' || true
+          unzip -l "$APK" | grep -E 'assets/(rootfs|dxvk)\.tar\.gz' || { echo "::error::rootfs.tar.gz or dxvk.tar.gz missing from APK"; exit 1; }
+          echo "APK contains required runtime assets."
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
