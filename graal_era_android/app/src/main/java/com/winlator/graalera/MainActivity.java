@@ -3,6 +3,7 @@ package com.winlator.graalera;
 import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.Context;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -14,6 +15,7 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.DocumentsContract;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.Gravity;
@@ -326,8 +328,15 @@ public class MainActivity extends Activity {
 
     private void updateGamePathDisplay() {
         if (gamePathText == null) return;
+        // Gate direct File reads on storage manager to avoid EACCES.
+        boolean mgr = ensureStorageManager();
         String path;
-        if (selectedGameFile != null && selectedGameFile.exists() && selectedGameFile.canRead()) {
+        if (!mgr) {
+            path = "All Files Access not granted.\nTap Play to grant storage permission.";
+            gamePathText.setTextColor(0xFFFF0000);
+            selectedGameFile = null;
+            selectedGameDir = null;
+        } else if (selectedGameFile != null && selectedGameFile.exists() && selectedGameFile.canRead()) {
             path = "Selected: " + selectedGameFile.getAbsolutePath()
                     + "\nExists: yes, Readable: yes";
             gamePathText.setTextColor(0xFF00FF00);
@@ -415,8 +424,36 @@ public class MainActivity extends Activity {
     }
 
     private void startGameWithSelectedFile() {
-        if (selectedGameFile == null || !selectedGameFile.exists() || !selectedGameFile.canRead()) {
+        if (selectedGameFile == null || !selectedGameFile.exists()) {
             showError("Please select a valid Era.exe first.");
+            return;
+        }
+        // Gate on storage manager so direct File reads of Era.exe don't throw EACCES.
+        if (!ensureStorageManager()) {
+            showError("All Files Access is required to read game files from /storage/emulated/0.\n"
+                    + "Please grant it in the settings page that just opened.");
+            return;
+        }
+        // Verify readability with a fallback to ContentResolver stream.
+        boolean readable = selectedGameFile.canRead();
+        if (!readable) {
+            log("File.canRead()=false, trying ContentResolver stream for "
+                    + selectedGameFile.getAbsolutePath());
+            try {
+                InputStream in = getContentResolver()
+                        .openInputStream(Uri.fromFile(selectedGameFile));
+                if (in != null) {
+                    in.close();
+                    readable = true;
+                    log("ContentResolver stream OK for selected game file.");
+                }
+            } catch (IOException e) {
+                log("ContentResolver stream failed: " + e.getMessage());
+            }
+        }
+        if (!readable) {
+            showError("Cannot read Era.exe (EACCES permission denied).\n"
+                    + "Grant All Files Access and try again.");
             return;
         }
         saveSelectedGamePath(selectedGameFile.getAbsolutePath());
@@ -443,6 +480,52 @@ public class MainActivity extends Activity {
                 showError("Error: " + t.getMessage());
             }
         }).start();
+    }
+
+    /**
+     * Ensure MANAGE_EXTERNAL_STORAGE (or legacy READ/WRITE permissions) is granted
+     * before accessing /storage/emulated/0 directly. On API 30+, launches the
+     * system settings page if All Files Access is not yet granted.
+     * @return true if storage access is available, false if the user must act first.
+     */
+    private boolean ensureStorageManager() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            boolean mgr = Environment.isExternalStorageManager();
+            log("isExternalStorageManager()=" + mgr);
+            if (!mgr) {
+                log("MANAGE_EXTERNAL_STORAGE not granted. Opening All Files Access settings...");
+                Intent intent = new Intent(
+                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+                intent.setData(Uri.parse("package:" + getPackageName()));
+                // Fallback for devices that don't support the package-specific intent
+                try {
+                    startActivityForResult(intent, REQUEST_MANAGE_STORAGE);
+                } catch (Exception e) {
+                    Intent fallback = new Intent(
+                            Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
+                    startActivityForResult(fallback, REQUEST_MANAGE_STORAGE);
+                }
+            }
+            return mgr;
+        } else {
+            boolean rd = checkSelfPermission(
+                    android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                    == PackageManager.PERMISSION_GRANTED;
+            boolean wr = checkSelfPermission(
+                    android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    == PackageManager.PERMISSION_GRANTED;
+            log("Legacy storage permissions: READ=" + rd + " WRITE=" + wr);
+            if (!rd || !wr) {
+                log("Requesting legacy storage permissions...");
+                requestPermissions(
+                        new String[]{
+                                android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                                android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+                        },
+                        REQUEST_STORAGE_PERMISSION);
+            }
+            return rd && wr;
+        }
     }
 
     private String loadSavedGamePath() {
@@ -553,6 +636,51 @@ public class MainActivity extends Activity {
     }
 
     /**
+     * Fallback for folders where direct File API access throws EACCES:
+     * uses DocumentFile.fromTreeUri to list the folder contents.
+     */
+    private File findEraExeInFolderViaDocumentFile(Uri folderUri) {
+        try {
+            android.provider.DocumentFile folder =
+                    android.provider.DocumentFile.fromTreeUri(this, folderUri);
+            if (folder == null || !folder.isDirectory()) return null;
+            android.provider.DocumentFile[] files = folder.listFiles();
+            if (files != null) {
+                for (android.provider.DocumentFile f : files) {
+                    if (f.isFile() && GAME_EXE_NAME.equalsIgnoreCase(f.getName())) {
+                        // Return a File pointing to the resolved real path if possible.
+                        String real = uriToRealPath(f.getUri());
+                        if (real != null) {
+                            File file = new File(real);
+                            if (file.exists() && file.isFile()) return file;
+                        }
+                        // Otherwise return null; caller will handle copy fallback.
+                        return null;
+                    }
+                    if (f.isDirectory()) {
+                        android.provider.DocumentFile[] children = f.listFiles();
+                        if (children != null) {
+                            for (android.provider.DocumentFile child : children) {
+                                if (child.isFile()
+                                        && GAME_EXE_NAME.equalsIgnoreCase(child.getName())) {
+                                    String real = uriToRealPath(child.getUri());
+                                    if (real != null) {
+                                        File file = new File(real);
+                                        if (file.exists() && file.isFile()) return file;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log("DocumentFile folder scan failed: " + e.getMessage());
+        }
+        return null;
+    }
+
+    /**
      * Handle an ACTION_OPEN_DOCUMENT_TREE result: persist the permission,
      * resolve to a real path, locate Era.exe inside it, and store both the
      * game dir and the exe path.
@@ -579,6 +707,10 @@ public class MainActivity extends Activity {
             return;
         }
         File exe = findEraExeInGameDir(folder);
+        if (exe == null) {
+            // File API failed (likely EACCES); try DocumentFile.fromTreeUri fallback.
+            exe = findEraExeInFolderViaDocumentFile(uri);
+        }
         if (exe == null) {
             log(GAME_EXE_NAME + " not found in picked folder: " + real);
             showError(GAME_EXE_NAME + " not found in:\n" + real
@@ -614,7 +746,26 @@ public class MainActivity extends Activity {
                         + (selectedGameDir != null ? selectedGameDir.getAbsolutePath() : "?"));
                 return;
             }
-            log("Resolved path not readable: " + real);
+            // File.canRead() is false — try ContentResolver stream as fallback.
+            log("File.canRead()=false for " + real + "; trying ContentResolver stream...");
+            try {
+                InputStream in = getContentResolver().openInputStream(uri);
+                if (in != null) {
+                    in.close();
+                    selectedGameFile = f;
+                    selectedGameDir = f.getParentFile();
+                    saveSelectedGamePath(real);
+                    if (selectedGameDir != null) {
+                        saveSelectedGameDir(selectedGameDir.getAbsolutePath());
+                    }
+                    log("ContentResolver stream OK for Era.exe: " + real);
+                    log("Resolved game dir: "
+                            + (selectedGameDir != null ? selectedGameDir.getAbsolutePath() : "?"));
+                    return;
+                }
+            } catch (IOException e) {
+                log("ContentResolver stream failed: " + e.getMessage());
+            }
         }
         // Content-stream only: copy Era.exe into /storage/emulated/0/GraalEra/.
         String copied = copyUriToStableFile(uri, GAME_EXE_NAME);
@@ -637,6 +788,12 @@ public class MainActivity extends Activity {
     }
 
     private String copyUriToStableFile(Uri uri, String preferredName) {
+        // Gate on storage manager: writing to /storage/emulated/0/GraalEra/ needs All Files Access.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                && !Environment.isExternalStorageManager()) {
+            log("Cannot copy file: MANAGE_EXTERNAL_STORAGE not granted.");
+            return null;
+        }
         try {
             File destDir = new File(Environment.getExternalStorageDirectory(), GAME_DIR_NAME);
             if (!destDir.exists()) {
@@ -1340,6 +1497,13 @@ public class MainActivity extends Activity {
         if (logWriter != null) {
             logWriter.flush();
         }
+        // Gate on storage manager to avoid EACCES reading launch.log from /storage/emulated/0/.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                && !Environment.isExternalStorageManager()) {
+            log("MANAGE_EXTERNAL_STORAGE not granted; cannot share launch.log.");
+            showError("Grant All Files Access to share the launch log.");
+            return;
+        }
         File logFile = new File(Environment.getExternalStorageDirectory(), LAUNCH_LOG_NAME);
         if (!logFile.exists()) {
             log("Launch log not found: " + logFile.getAbsolutePath());
@@ -1383,19 +1547,60 @@ public class MainActivity extends Activity {
         byte[] bytes = full.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
 
         File saveFile = null;
+        Uri saveUri = null;
+
         // Primary: /storage/emulated/0/Download/logsEra.txt
-        try {
-            File downloadsDir = Environment.getExternalStoragePublicDirectory(
-                    Environment.DIRECTORY_DOWNLOADS);
-            if (downloadsDir != null) {
-                downloadsDir.mkdirs();
-                saveFile = new File(downloadsDir, SAVE_LOG_FILENAME);
+        // Only attempt direct File write when MANAGE_EXTERNAL_STORAGE is granted.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R
+                || Environment.isExternalStorageManager()) {
+            try {
+                File downloadsDir = Environment.getExternalStoragePublicDirectory(
+                        Environment.DIRECTORY_DOWNLOADS);
+                if (downloadsDir != null) {
+                    downloadsDir.mkdirs();
+                    saveFile = new File(downloadsDir, SAVE_LOG_FILENAME);
+                }
+            } catch (Exception e) {
+                log("Primary Downloads dir unavailable: " + e.getMessage());
             }
-        } catch (Exception e) {
-            log("Primary Downloads dir unavailable: " + e.getMessage());
+        } else {
+            log("Skipping direct Downloads write: isExternalStorageManager()=false");
         }
 
-        // Fallback: MediaStore.Downloads via app external files dir
+        // Fallback: MediaStore.Downloads content URI (works without MANAGE_EXTERNAL_STORAGE)
+        if (saveFile == null) {
+            try {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Downloads.DISPLAY_NAME, SAVE_LOG_FILENAME);
+                values.put(MediaStore.Downloads.MIME_TYPE, "text/plain");
+                values.put(MediaStore.Downloads.RELATIVE_PATH,
+                        Environment.DIRECTORY_DOWNLOADS);
+                saveUri = getContentResolver().insert(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (saveUri != null) {
+                    OutputStream os = getContentResolver().openOutputStream(saveUri);
+                    if (os != null) {
+                        os.write(bytes);
+                        os.flush();
+                        os.close();
+                        String msg = "Logs saved to MediaStore Downloads: " + saveUri
+                                + " (" + bytes.length + " bytes)";
+                        log(msg);
+                        if (showToast) {
+                            runOnUiThread(() -> {
+                                Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                                log(msg);
+                            });
+                        }
+                        return true;
+                    }
+                }
+            } catch (Exception e) {
+                log("MediaStore Downloads save failed: " + e.getMessage());
+            }
+        }
+
+        // Fallback 2: app external files dir Downloads (no special permission needed)
         if (saveFile == null) {
             File appDownloads = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
             if (appDownloads != null) {
