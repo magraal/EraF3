@@ -9,13 +9,17 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.provider.Settings;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.ViewGroup;
+import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+
+import androidx.core.content.FileProvider;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -24,8 +28,10 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.List;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -160,6 +166,39 @@ public class MainActivity extends Activity {
             log("Surface already valid, initializing native window...");
             initializeNativeWindow(surfaceView.getHolder().getSurface());
         }
+
+        // ---------------------------------------------------------------------
+        // Button bar: manual log entry + share launch.log
+        // ---------------------------------------------------------------------
+        FrameLayout buttonBar = new FrameLayout(this);
+        FrameLayout.LayoutParams barParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        barParams.gravity = Gravity.BOTTOM | Gravity.END;
+        barParams.setMargins(12, 8, 12, 12);
+        container.addView(buttonBar, barParams);
+
+        android.widget.LinearLayout btnRow = new android.widget.LinearLayout(this);
+        btnRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        btnRow.setGravity(Gravity.END);
+        FrameLayout.LayoutParams rowParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        buttonBar.addView(btnRow, rowParams);
+
+        Button addLogBtn = new Button(this);
+        addLogBtn.setText("Add Log Entry");
+        addLogBtn.setOnClickListener(v -> {
+            String stamp = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss")
+                    .format(new Date());
+            log("User action: Add Log Entry at " + stamp);
+        });
+        btnRow.addView(addLogBtn);
+
+        Button shareLogBtn = new Button(this);
+        shareLogBtn.setText("Share Log");
+        shareLogBtn.setOnClickListener(v -> shareLog());
+        btnRow.addView(shareLogBtn);
 
         requestStoragePermission();
     }
@@ -911,6 +950,32 @@ public class MainActivity extends Activity {
             sb.append("    (could not list assets: ").append(e.getMessage()).append(")\n");
         }
         return sb.toString();
+    }
+
+    private void shareLog() {
+        if (logWriter != null) {
+            logWriter.flush();
+        }
+        File logFile = new File(Environment.getExternalStorageDirectory(), LAUNCH_LOG_NAME);
+        if (!logFile.exists()) {
+            log("Launch log not found: " + logFile.getAbsolutePath());
+            showError("Launch log not found: " + logFile.getAbsolutePath());
+            return;
+        }
+        Uri uri = FileProvider.getUriForFile(
+                this, "com.winlator.graalera.fileprovider", logFile);
+        Intent share = new Intent(Intent.ACTION_SEND);
+        share.setType("text/plain");
+        share.putExtra(Intent.EXTRA_STREAM, uri);
+        share.putExtra(Intent.EXTRA_SUBJECT, "Graal Era launch.log");
+        share.putExtra(Intent.EXTRA_TEXT, "Graal Era launch log");
+        share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivity(Intent.createChooser(share, "Share launch.log"));
+        } catch (Exception e) {
+            log("Share failed: " + e.getMessage());
+            showError("Share failed: " + e.getMessage());
+        }
     }
 
     private void copyDll(File srcDir, String dll, File destDir) {
