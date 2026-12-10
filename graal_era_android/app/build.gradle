@@ -40,7 +40,7 @@ android {
         debug {
             // Keep large runtime archives uncompressed for immediate extraction.
             aaptOptions {
-                noCompress "tar.gz", "tar.xz", "tzst"
+                noCompress "tar", "tar.gz", "tar.xz", "tzst"
             }
         }
         release {

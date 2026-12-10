@@ -6,12 +6,13 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.util.zip.GZIPInputStream;
 
 /**
- * Minimal streaming tar.gz extractor used to unpack Winlator-style runtime
+ * Minimal streaming tar extractor used to unpack Winlator-style runtime
  * archives (rootfs, DXVK, wine components) from assets into the app's private
  * files directory. Supports UStar prefixes and GNU long-name entries.
+ * Archives are stored uncompressed (.tar) in the APK so AAPT2 does not
+ * decompress them during packaging.
  */
 public final class TarExtractor {
 
@@ -30,8 +31,7 @@ public final class TarExtractor {
             throw new IOException("Cannot create destination dir: " + destDir);
         }
 
-        InputStream raw = assets.open(assetPath);
-        GZIPInputStream gz = new GZIPInputStream(raw);
+        InputStream gz = assets.open(assetPath);
         byte[] header = new byte[BLOCK];
         int totalFiles = 0;
         long totalBytes = 0;

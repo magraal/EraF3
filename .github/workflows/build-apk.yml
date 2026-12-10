@@ -64,27 +64,29 @@ jobs:
           fi
           echo "DXVK present."
 
-      # Convert every committed .tzst (zstd tar) archive into .tar.gz
-      # so the app can extract them with plain Java (GZIPInputStream + tar).
-      # .tzst files are removed after conversion so they are not bundled
-      # into the APK (which would double its size).
-      - name: Convert all runtime archives to .tar.gz for Java extraction
+      # Convert every committed .tzst (zstd tar) archive into plain .tar
+      # so the app can extract them directly from assets.
+      # AAPT2 decompresses .gz content during APK packaging, so .tar.gz files
+      # end up as plain .tar in the APK anyway. Producing .tar directly avoids
+      # that double-processing. .tzst files are removed after conversion so they
+      # are not bundled into the APK (which would double its size).
+      - name: Convert all runtime archives to .tar for Java extraction
         run: |
           set -e
           ASSETS_DIR="graal_era_android/app/src/main/assets"
           echo "Converting all .tzst archives in $ASSETS_DIR ..."
           find "$ASSETS_DIR" -name '*.tzst' -type f | while read -r tzst; do
-            gz="${tzst%.tzst}.tar.gz"
-            echo "Converting $tzst -> $gz ..."
-            zstd -dc "$tzst" | gzip > "$gz"
+            tar="${tzst%.tzst}.tar"
+            echo "Converting $tzst -> $tar ..."
+            zstd -dc "$tzst" > "$tar"
             rm "$tzst"
-            echo "  OK: $gz ($(ls -lh "$gz" | awk '{print $5}'))"
+            echo "  OK: $tar ($(ls -lh "$tar" | awk '{print $5}'))"
           done
-          # MainActivity expects dxvk.tar.gz (no version suffix).
-          DXVK_GZ="$ASSETS_DIR/dxwrapper/dxvk.tar.gz"
-          if [ -f "$ASSETS_DIR/dxwrapper/dxvk-2.4.1.tar.gz" ]; then
-            mv "$ASSETS_DIR/dxwrapper/dxvk-2.4.1.tar.gz" "$DXVK_GZ"
-            echo "Renamed dxvk-2.4.1.tar.gz -> dxvk.tar.gz"
+          # MainActivity expects dxvk.tar (no version suffix).
+          DXVK_TAR="$ASSETS_DIR/dxwrapper/dxvk.tar"
+          if [ -f "$ASSETS_DIR/dxwrapper/dxvk-2.4.1.tar" ]; then
+            mv "$ASSETS_DIR/dxwrapper/dxvk-2.4.1.tar" "$DXVK_TAR"
+            echo "Renamed dxvk-2.4.1.tar -> dxvk.tar"
           fi
 
       - name: Strictly verify converted runtime archives are non-empty
@@ -93,10 +95,10 @@ jobs:
           ASSETS_DIR="graal_era_android/app/src/main/assets"
           echo "Assets directory contents:"
           ls -lh "$ASSETS_DIR"
-          test -s "$ASSETS_DIR/rootfs.tar.gz" || { echo "::error::rootfs.tar.gz missing or empty"; exit 1; }
-          echo "rootfs.tar.gz verified non-empty."
-          test -s "$ASSETS_DIR/dxwrapper/dxvk.tar.gz" || { echo "::error::dxvk.tar.gz missing or empty"; exit 1; }
-          echo "dxvk.tar.gz verified non-empty."
+          test -s "$ASSETS_DIR/rootfs.tar" || { echo "::error::rootfs.tar missing or empty"; exit 1; }
+          echo "rootfs.tar verified non-empty."
+          test -s "$ASSETS_DIR/dxwrapper/dxvk.tar" || { echo "::error::dxvk.tar missing or empty"; exit 1; }
+          echo "dxvk.tar verified non-empty."
 
       - name: Make gradlew executable
         run: cd graal_era_android && chmod +x ./gradlew
@@ -110,7 +112,7 @@ jobs:
           APK="graal_era_android/app/build/outputs/apk/debug/app-debug.apk"
           echo "APK contents (assets/):"
           unzip -l "$APK" | grep 'assets/' || true
-          unzip -l "$APK" | grep -E 'assets/(rootfs|dxvk)\.tar\.gz' || { echo "::error::rootfs.tar.gz or dxvk.tar.gz missing from APK"; exit 1; }
+          unzip -l "$APK" | grep -E 'assets/(rootfs|dxvk)\.tar' || { echo "::error::rootfs.tar or dxvk.tar missing from APK"; exit 1; }
           echo "APK contains required runtime assets."
 
       - name: Upload APK artifact

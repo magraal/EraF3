@@ -51,9 +51,9 @@ public class MainActivity extends Activity {
     private static final String GAME_DIR_NAME = "GraalEra";
     private static final String GAME_EXE_NAME = "Era.exe";
 
-    // Assets produced by the CI workflow (converted from the committed .tzst).
-    private static final String ROOTFS_ASSET = "rootfs.tar.gz";
-    private static final String DXVK_ASSET = "dxvk.tar.gz";
+    // Assets bundled in the APK (plain .tar, produced by CI from committed .tzst).
+    private static final String ROOTFS_ASSET = "rootfs.tar";
+    private static final String DXVK_ASSET = "dxvk.tar";
 
     private static final String WINE_RELATIVE = "opt/wine/bin/wine";
     private static final String WINEBOOT_RELATIVE = "opt/wine/bin/wineboot";
@@ -286,7 +286,7 @@ public class MainActivity extends Activity {
         if (!assetExists(ROOTFS_ASSET)) {
             throw new IOException("Missing asset " + ROOTFS_ASSET
                     + "\nAvailable assets in getAssets():\n" + listAvailableAssets()
-                    + "(the CI workflow converts rootfs.tzst -> rootfs.tar.gz)");
+                    + "(the CI workflow converts rootfs.tzst -> rootfs.tar)");
         }
 
         try {
