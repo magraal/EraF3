@@ -41,11 +41,17 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -56,7 +62,8 @@ import java.util.concurrent.locks.ReentrantLock;
  *   1. Show launcher overlay (pick game file or use saved path).
  *   2. Attach a full-screen SurfaceView (native game window) + scrollable log overlay.
  *   3. Mirror every log line to /storage/emulated/0/GraalEra/launch.log.
- *   4. Handle reset_runtime.txt trigger to wipe and re-extract runtime.
+ *   4. Handle reset_runtime.txt trigger (or the launcher's "Reset Prefix /
+ *      Re-extract" button) to wipe and re-extract the runtime.
  *   5. Request storage permissions.
  *   6. First-boot runtime setup:
  *        - extract rootfs (Wine + X11 libs) from assets into filesDir
@@ -64,8 +71,15 @@ import java.util.concurrent.locks.ReentrantLock;
  *        - initialize WINEPREFIX (wineboot) with guard against double-run
  *        - install DXVK DLLs into the prefix
  *        - start the X11 display server on DISPLAY=:0
- *   7. Launch Era.exe via libbox64.so + Wine, streaming stdout/stderr to
- *      both screen and launch.log, with WINEDLLOVERRIDES fallback to WineD3D.
+ *   7. Launch Era.exe via libbox64.so + Wine with a clean environment
+ *      (WINEPREFIX/WINEARCH/WINEDEBUG/DISPLAY/HOME/TMPDIR auto-detected),
+ *      printing the full stdout, stderr and exit code of every command and
+ *      flushing logsEra.txt on any non-zero exit; WINEDLLOVERRIDES fallback
+ *      to WineD3D.
+ *   8. libbox64.so is glibc-built, so when its PT_INTERP does not exist on the
+ *      device (ProcessBuilder.start() -> error=2, No such file or directory),
+ *      log ELF/library diagnostics and retry through the rootfs dynamic linker
+ *      (usr/lib/ld-linux-aarch64.so.1 --library-path ...) instead.
  */
 public class MainActivity extends Activity {
 
@@ -90,6 +104,10 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "GraalEraPrefs";
     private static final String PREFS_GAME_PATH = "selected_game_path";
     private static final String PREFS_GAME_DIR = "selected_game_dir";
+    private static final String PREFS_WINE_DEBUG = "wine_debug_mode";
+
+    /** Default WINEDEBUG value used when the user has not configured one. */
+    private static final String DEFAULT_WINEDEBUG = "-all";
 
     private SurfaceView surfaceView;
     private ScrollView logScroll;
@@ -105,6 +123,9 @@ public class MainActivity extends Activity {
     // WINEPREFIX initialization guard (prevents duplicate runs).
     private final ReentrantLock winePrefixLock = new ReentrantLock();
     private volatile boolean winePrefixDone = false;
+
+    // Set by the launcher's "Reset Prefix / Re-extract" button; consumed by runRuntime().
+    private volatile boolean resetRuntimeRequested = false;
 
     // Launcher UI
     private FrameLayout launcherPanel;
@@ -313,6 +334,16 @@ public class MainActivity extends Activity {
             playButton.setEnabled(false);
             playButton.setOnClickListener(v -> startGameWithSelectedFile());
             panel.addView(playButton, btnParams);
+
+            // Reset Prefix / Re-extract button.
+            // Wipes the runtime (rootfs + wineprefix), re-extracts from assets and
+            // re-initializes the prefix without reinstalling the APK. Use this whenever
+            // the extracted rootfs or the Wine prefix ends up in a bad state (e.g.
+            // libbox64.so failing with error=2, "No such file or directory").
+            Button resetButton = new Button(this);
+            resetButton.setText("Reset Prefix / Re-extract");
+            resetButton.setOnClickListener(v -> resetRuntimeAndRerun());
+            panel.addView(resetButton, btnParams);
 
             updateGamePathDisplay();
         });
@@ -786,14 +817,25 @@ public class MainActivity extends Activity {
         }
         File gameDir = exe.getParentFile();
 
-        // Reset trigger: wipe runtime files if reset_runtime.txt exists.
+        // Reset trigger: wipe runtime files if reset_runtime.txt exists, or if the
+        // launcher's "Reset Prefix / Re-extract" button set resetRuntimeRequested.
+        // After wiping, fall through so the extraction + Wine prefix initialization
+        // below re-creates everything cleanly (no APK reinstall needed).
         File resetTrigger = new File(gameDir, RESET_TRIGGER_NAME);
-        if (resetTrigger.exists()) {
-            log("Reset trigger detected: " + resetTrigger.getAbsolutePath());
+        if (resetTrigger.exists() || resetRuntimeRequested) {
+            if (resetRuntimeRequested) {
+                log("Reset Prefix / Re-extract requested from the launcher.");
+            } else {
+                log("Reset trigger detected: " + resetTrigger.getAbsolutePath());
+            }
+            resetRuntimeRequested = false;
             wipeRuntime();
-            resetTrigger.delete();
-            log("Runtime wiped. Re-extracting on next launch.");
-            return;
+            if (resetTrigger.exists()) {
+                resetTrigger.delete();
+            }
+            log("Runtime wiped. Re-extracting rootfs and re-initializing the Wine prefix...");
+            // Fall through: prepareRootfs()/prepareWinePrefix() below will re-extract
+            // and re-create the prefix from scratch.
         }
 
         log("Game directory: " + gameDir.getAbsolutePath());
@@ -832,7 +874,35 @@ public class MainActivity extends Activity {
             String stackTrace = android.util.Log.getStackTraceString(t);
             showError("Runtime error:\n" + t.getMessage() + "\n\n" + stackTrace);
             log("Stack trace:\n" + stackTrace);
+            // Flush the full log to logsEra.txt whenever the runtime throws, so the
+            // failure (e.g. libbox64.so error=2) is captured without pressing Save Logs.
+            flushLogsToLogsEra();
         }
+    }
+
+    /**
+     * Launcher action ("Reset Prefix / Re-extract"): wipe the runtime (rootfs +
+     * wineprefix) and re-run the whole pipeline from scratch - re-extraction from
+     * assets, Wine prefix initialization (wineboot), and game launch - without
+     * reinstalling the APK. Consumed by runRuntime() via resetRuntimeRequested.
+     */
+    private void resetRuntimeAndRerun() {
+        log("=== Reset Prefix / Re-extract requested ===");
+        resetRuntimeRequested = true;
+        hideLauncher();
+        new Thread(() -> {
+            try {
+                Thread.sleep(300);
+                runRuntime();
+            } catch (Throwable t) {
+                Log.e("MainActivity", "Reset/re-extract failed", t);
+                String stackTrace = android.util.Log.getStackTraceString(t);
+                showError("Reset / re-extract failed:\n" + t.getMessage()
+                        + "\n\n" + stackTrace);
+                log("Reset / re-extract failed:\n" + stackTrace);
+                flushLogsToLogsEra();
+            }
+        }, "ResetRuntime").start();
     }
 
     private void wipeRuntime() {
@@ -986,30 +1056,35 @@ public class MainActivity extends Activity {
                 winePrefix.mkdirs();
             }
 
-            String rootfsLib = rootfsDir.getAbsolutePath() + "/usr/lib";
-            String rootfsLib64 = rootfsDir.getAbsolutePath() + "/usr/lib/aarch64-linux-gnu";
+            String libPath = joinPaths(collectLibrarySearchPaths(rootfsDir, new String[0]));
 
             // Determine WINEDLLOVERRIDES based on DXVK availability.
             String winedllOverrides = determineWineDllOverrides();
 
+            // Clean Wine environment before running wineboot:
+            // WINEPREFIX, WINEARCH, WINEDEBUG, DISPLAY=:0, HOME, TMPDIR (+ library path).
+            File wineserver = detectWineserver(rootfsDir);
+            Map<String, String> wineEnv = new LinkedHashMap<>(System.getenv());
+            applyWineRuntimeEnvironment(wineEnv, rootfsDir, winePrefix,
+                    "win64".equals(detectWineArch(rootfsDir)));
+            wineEnv.put("LD_LIBRARY_PATH", libPath);
+            wineEnv.put("BOX64_LD_LIBRARY_PATH", libPath);
+            wineEnv.put("WINEDLLOVERRIDES", winedllOverrides);
+            String[] envArr = envMapToArray(wineEnv);
+
+            if (wineserver != null) {
+                log("wineserver available at " + wineserver.getAbsolutePath()
+                        + " (Wine will use it automatically).");
+            }
+
             // Run wineboot (standalone) or "wine wineboot" (via wine itself).
+            // Note: the working directory (winePrefix) is mkdirs()'d by runCommand
+            // before ProcessBuilder.start() runs.
             if (wineboot != null) {
-                runCommand(box64, wineboot, winePrefix,
-                        new String[]{
-                                "HOME=" + getFilesDir().getAbsolutePath(),
-                                "WINEPREFIX=" + winePrefix.getAbsolutePath(),
-                                "DISPLAY=:0",
-                                "LD_LIBRARY_PATH=" + rootfsLib + ":" + rootfsLib64,
-                                "WINEDLLOVERRIDES=" + winedllOverrides});
+                runCommand(box64, wineboot, winePrefix, envArr);
             } else {
-                runCommand(box64, wineBinForWineboot, winePrefix,
-                        new String[]{
-                                "HOME=" + getFilesDir().getAbsolutePath(),
-                                "WINEPREFIX=" + winePrefix.getAbsolutePath(),
-                                "DISPLAY=:0",
-                                "LD_LIBRARY_PATH=" + rootfsLib + ":" + rootfsLib64,
-                                "WINEDLLOVERRIDES=" + winedllOverrides,
-                                "wineboot"});
+                runCommand(box64, wineBinForWineboot, winePrefix, envArr,
+                        new String[]{"wineboot"});
             }
 
             // Mark initialization complete.
@@ -1177,11 +1252,13 @@ public class MainActivity extends Activity {
             if (xBin.exists()) {
                 log("Starting X server: " + xBin.getAbsolutePath());
                 try {
-                    ProcessBuilder pb = new ProcessBuilder(box64.getAbsolutePath(),
-                            xBin.getAbsolutePath(), ":0");
-                    pb.environment().put("DISPLAY", ":0");
-                    pb.redirectErrorStream(true);
-                    pb.start();
+                    List<String> cmd = new ArrayList<>();
+                    cmd.add(absPath(box64));
+                    cmd.add(xBin.getAbsolutePath());
+                    cmd.add(":0");
+                    // startDetached retries via the dynamic linker when the plain
+                    // exec of libbox64.so fails with error=2 (missing PT_INTERP).
+                    startDetached(cmd, rootfsDir, new String[]{"DISPLAY=:0"});
                     log("X server launched on DISPLAY=:0");
                     return;
                 } catch (IOException e) {
@@ -1196,10 +1273,14 @@ public class MainActivity extends Activity {
 
     private void launchGame(File box64, File rootfsDir, File winePrefix, File exe)
             throws Exception {
-        // Dynamically discover wine binary inside rootfs (up to 5 levels deep).
-        File wineBin = findWineBinary(rootfsDir, "wine", MAX_SEARCH_DEPTH);
-        if (wineBin == null) {
-            // Fall back to hardcoded relative path.
+        // Auto-detect wine / wine64 / wineserver inside the rootfs.
+        File wineBin = detectWineBinary(rootfsDir);
+        if (!wineBin.exists()) {
+            // Fall back to a recursive search for plain "wine".
+            File alt = findWineBinary(rootfsDir, "wine", MAX_SEARCH_DEPTH);
+            if (alt != null) wineBin = alt;
+        }
+        if (!wineBin.exists()) {
             wineBin = new File(rootfsDir, "opt/wine/bin/wine");
         }
         if (!wineBin.exists()) {
@@ -1208,107 +1289,64 @@ public class MainActivity extends Activity {
                     + "Rootfs directory tree (top " + MAX_TREE_DEPTH + " levels):\n"
                     + printDirectoryTree(rootfsDir, MAX_TREE_DEPTH));
         }
+        File wineserver = detectWineserver(rootfsDir);
+        String wineArch = detectWineArch(rootfsDir);
+        boolean is64Bit = "win64".equals(wineArch);
 
-        File tmpDir = new File(getFilesDir(), "tmp");
-        if (!tmpDir.exists()) {
-            tmpDir.mkdirs();
-        }
+        // The working directory (game dir) must exist before ProcessBuilder.start().
+        File exeDir = ensureWorkingDir(exe.getParentFile());
+        ensureWorkingDir(new File(getFilesDir(), "tmp"));
 
         log("Launching " + GAME_EXE_NAME + " via Box64 + Wine...");
-        log("Box64: " + box64.getAbsolutePath());
-        log("Wine: " + wineBin.getAbsolutePath());
-        log("WINEPREFIX: " + winePrefix.getAbsolutePath());
+        log("Box64: " + absPath(box64));
+        log("Wine: " + wineBin.getAbsolutePath() + " (WINEARCH=" + wineArch + ")");
+        log("wineserver: " + (wineserver != null ? wineserver.getAbsolutePath() : "<not found>"));
+        log("WINEPREFIX: " + absPath(winePrefix));
 
-        ProcessBuilder pb = new ProcessBuilder(
-                box64.getAbsolutePath(),
-                wineBin.getAbsolutePath(),
-                exe.getAbsolutePath());
-        pb.directory(exe.getParentFile());
-        pb.redirectErrorStream(true);
-
-        String rootfsLib = rootfsDir.getAbsolutePath() + "/usr/lib";
-        String rootfsLib64 = rootfsDir.getAbsolutePath() + "/usr/lib/aarch64-linux-gnu";
-        String rootfsLibBase = rootfsDir.getAbsolutePath() + "/lib";
+        String libPath = joinPaths(collectLibrarySearchPaths(rootfsDir, new String[0]));
 
         // Determine WINEDLLOVERRIDES (DXVK if available, else WineD3D).
         String winedllOverrides = determineWineDllOverrides();
 
-        pb.environment().put("HOME", getFilesDir().getAbsolutePath());
-        pb.environment().put("TMPDIR", tmpDir.getAbsolutePath());
-        pb.environment().put("DISPLAY", ":0");
-        pb.environment().put("WINEPREFIX", winePrefix.getAbsolutePath());
-        pb.environment().put("WINEDLLOVERRIDES", winedllOverrides);
-        pb.environment().put("BOX64_NOBANNER", "0");
-        pb.environment().put("BOX64_LOG", "0");
-        pb.environment().put("BOX64_LD_LIBRARY_PATH", rootfsLib + ":" + rootfsLib64);
-        pb.environment().put("LD_LIBRARY_PATH", rootfsLib + ":" + rootfsLib64 + ":" + rootfsLibBase);
-        pb.environment().put("MESA_GL_VERSION_OVERRIDE", "4.5");
-        pb.environment().put("SDL_AUDIODRIVER", "openslES");
-        pb.environment().put("BOX64_DYNAREC", "1");
+        List<String> cmd = new ArrayList<>();
+        cmd.add(absPath(box64));
+        cmd.add(wineBin.getAbsolutePath());
+        cmd.add(exe.getAbsolutePath());
 
-        // Vulkan ICD: prefer the Android system Vulkan, else the bundled Turnip.
-        File systemVk = new File("/system/lib64/libvulkan.so");
-        File turnipIcd = new File(getFilesDir(), "graphics_driver/turnip/icd");
-        if (systemVk.exists()) {
-            pb.environment().put("VK_ICD_FILENAMES", systemVk.getAbsolutePath());
-        } else if (turnipIcd.exists()) {
-            File icd = findFile(turnipIcd, ".json", true);
-            if (icd != null) {
-                pb.environment().put("VK_ICD_FILENAMES", icd.getAbsolutePath());
-            }
-        }
+        // Clean Wine environment before launching Era.exe:
+        // WINEPREFIX, WINEARCH, WINEDEBUG, DISPLAY=:0, HOME, TMPDIR.
+        Map<String, String> env = new LinkedHashMap<>(System.getenv());
+        applyWineRuntimeEnvironment(env, rootfsDir, winePrefix, is64Bit);
+        env.put("LD_LIBRARY_PATH", libPath);
+        env.put("BOX64_LD_LIBRARY_PATH", libPath);
+        env.put("WINEDLLOVERRIDES", winedllOverrides);
+        env.put("BOX64_NOBANNER", "0");
+        env.put("BOX64_LOG", "0");
+        env.put("MESA_GL_VERSION_OVERRIDE", "4.5");
+        env.put("SDL_AUDIODRIVER", "openslES");
+        env.put("BOX64_DYNAREC", "1");
+        String[] envArr = envMapToArray(env);
 
-        log("WINEDLLOVERRIDES=" + winedllOverrides);
+        // launchAndLog prints the full stdout, stderr and exit code, retries via the
+        // dynamic linker on error=2, and flushes logsEra.txt on non-zero exit.
+        int exitCode = launchAndLog(cmd, exeDir, envArr, "Era.exe (DXVK)");
+        if (exitCode != 0) {
+            log("Era.exe exited with code " + exitCode
+                    + "; retrying with WineD3D (no DLL overrides)...");
+            Map<String, String> env2 = new LinkedHashMap<>(System.getenv());
+            applyWineRuntimeEnvironment(env2, rootfsDir, winePrefix, is64Bit);
+            env2.put("LD_LIBRARY_PATH", libPath);
+            env2.put("BOX64_LD_LIBRARY_PATH", libPath);
+            env2.put("WINEDLLOVERRIDES", ""); // WineD3D fallback
+            env2.put("BOX64_NOBANNER", "0");
+            env2.put("BOX64_LOG", "0");
+            env2.put("MESA_GL_VERSION_OVERRIDE", "4.5");
+            env2.put("SDL_AUDIODRIVER", "openslES");
+            env2.put("BOX64_DYNAREC", "1");
+            String[] envArr2 = envMapToArray(env2);
 
-        Process process = pb.start();
-
-        // Stream stdout+stderr to both screen and launch.log.
-        BufferedReader reader = new BufferedReader(
-                new InputStreamReader(process.getInputStream()));
-        String line;
-        int lineCount = 0;
-        while ((line = reader.readLine()) != null) {
-            log("GAME: " + line);
-            lineCount++;
-            if (lineCount == 3) {
-                scheduleHideLogOverlay();
-            }
-        }
-
-        int exitCode = process.waitFor();
-        log("Game process exited with code: " + exitCode);
-
-        // If DXVK was used and game failed, retry with WineD3D fallback.
-        if (exitCode != 0 && !winedllOverrides.isEmpty()) {
-            log("Game failed with DXVK overrides; retrying with WineD3D fallback...");
-            ProcessBuilder pb2 = new ProcessBuilder(
-                    box64.getAbsolutePath(),
-                    wineBin.getAbsolutePath(),
-                    exe.getAbsolutePath());
-            pb2.directory(exe.getParentFile());
-            pb2.redirectErrorStream(true);
-            pb2.environment().put("HOME", getFilesDir().getAbsolutePath());
-            pb2.environment().put("TMPDIR", tmpDir.getAbsolutePath());
-            pb2.environment().put("DISPLAY", ":0");
-            pb2.environment().put("WINEPREFIX", winePrefix.getAbsolutePath());
-            pb2.environment().put("WINEDLLOVERRIDES", ""); // WineD3D fallback
-            pb2.environment().put("BOX64_NOBANNER", "0");
-            pb2.environment().put("BOX64_LOG", "0");
-            pb2.environment().put("BOX64_LD_LIBRARY_PATH", rootfsLib + ":" + rootfsLib64);
-            pb2.environment().put("LD_LIBRARY_PATH", rootfsLib + ":" + rootfsLib64 + ":" + rootfsLibBase);
-            pb2.environment().put("MESA_GL_VERSION_OVERRIDE", "4.5");
-            pb2.environment().put("SDL_AUDIODRIVER", "openslES");
-            pb2.environment().put("BOX64_DYNAREC", "1");
-
-            Process process2 = pb2.start();
-            BufferedReader reader2 = new BufferedReader(
-                    new InputStreamReader(process2.getInputStream()));
-            String line2;
-            while ((line2 = reader2.readLine()) != null) {
-                log("GAME (WineD3D fallback): " + line2);
-            }
-            int exitCode2 = process2.waitFor();
-            log("Game process (WineD3D fallback) exited with code: " + exitCode2);
+            int exitCode2 = launchAndLog(cmd, exeDir, envArr2, "Era.exe (WineD3D fallback)");
+            log("Era.exe (WineD3D fallback) exited with code: " + exitCode2);
         }
     }
 
@@ -1387,39 +1425,653 @@ public class MainActivity extends Activity {
         return box64;
     }
 
-    private void runCommand(File box64, File binary, File cwd, String[] env) throws Exception {
-        runCommand(box64, binary, cwd, env, new String[0]);
+    // ---------------------------------------------------------------------
+    // Command execution helpers
+    // ---------------------------------------------------------------------
+
+    /**
+     * Ensures |dir| exists (mkdirs) so ProcessBuilder.start() does not fail with
+     * ENOENT / error=2 when the working directory (e.g. the Wine prefix) is
+     * missing. Returns |dir| unchanged (may be null).
+     */
+    private File ensureWorkingDir(File dir) {
+        if (dir == null) return null;
+        if (!dir.exists()) {
+            dir.mkdirs();
+            log("Created working directory: " + dir.getAbsolutePath());
+        }
+        return dir;
     }
 
-    private void runCommand(File box64, File binary, File cwd, String[] env,
-                            String[] extraArgs) throws Exception {
-        List<String> cmd = new ArrayList<>();
-        cmd.add(box64.getAbsolutePath());
-        cmd.add(binary.getAbsolutePath());
-        for (String arg : extraArgs) {
-            cmd.add(arg);
+    private static String absPath(File f) {
+        return f == null ? "null" : f.getAbsolutePath();
+    }
+
+    private static String joinCommand(List<String> cmd) {
+        StringBuilder sb = new StringBuilder();
+        if (cmd != null) {
+            for (int i = 0; i < cmd.size(); i++) {
+                if (i > 0) sb.append(" ");
+                sb.append(String.valueOf(cmd.get(i)));
+            }
         }
+        return sb.toString();
+    }
+
+    /**
+     * Flushes the crash-safe log buffer to logsEra.txt. Called whenever any
+     * command exits non-zero or throws, so failures are captured without the
+     * user having to press "Save Logs".
+     */
+    private void flushLogsToLogsEra() {
+        try {
+            if (logWriter != null) {
+                logWriter.flush();
+            }
+        } catch (Throwable ignored) {
+            // best-effort diagnostics; ignore
+        }
+        saveLogsToDownload(false);
+    }
+
+    // ---------------------------------------------------------------------
+    // ELF diagnostics (error=2 when executing libbox64.so)
+    // ---------------------------------------------------------------------
+
+    /**
+     * Reads the PT_INTERP interpreter path from an ELF64 little-endian file
+     * (e.g. libbox64.so). Pure-Java implementation so it works on device where
+     * readelf/strings are not available. Returns null when the file is not a
+     * parseable ELF or has no PT_INTERP segment.
+     */
+    private String readElfInterpreter(File file) {
+        if (file == null || !file.exists() || file.length() < 64) return null;
+        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+            byte[] eh = new byte[64];
+            raf.readFully(eh);
+            if ((eh[0] & 0xFF) != 0x7F || eh[1] != 'E' || eh[2] != 'L' || eh[3] != 'F') {
+                return null;
+            }
+            if ((eh[4] & 0xFF) != 2) return null; // ELFCLASS64 only
+            if ((eh[5] & 0xFF) != 1) return null; // ELFDATA2LSB only
+            ByteBuffer bb = ByteBuffer.wrap(eh).order(ByteOrder.LITTLE_ENDIAN);
+            long phoff = bb.getLong(32);
+            int phentsize = bb.getShort(54) & 0xFFFF;
+            int phnum = bb.getShort(56) & 0xFFFF;
+            for (int i = 0; i < phnum; i++) {
+                byte[] ph = new byte[phentsize];
+                raf.seek(phoff + (long) i * phentsize);
+                raf.readFully(ph);
+                ByteBuffer pb = ByteBuffer.wrap(ph).order(ByteOrder.LITTLE_ENDIAN);
+                int type = pb.getInt(0);
+                if (type != 3) continue; // PT_INTERP == 3
+                long off = pb.getLong(8);
+                long sz = pb.getLong(32);
+                if (off < 0 || sz <= 0 || off + sz > file.length()) continue;
+                raf.seek((int) off);
+                byte[] s = new byte[(int) sz];
+                raf.readFully(s);
+                return new String(s, StandardCharsets.US_ASCII).trim();
+            }
+        } catch (Exception ignored) {
+            // Best-effort diagnostics; fall through to null.
+        }
+        return null;
+    }
+
+    /**
+     * Fallback PT_INTERP lookup via an external readelf when that tool exists on
+     * the device (rare on stock Android, but harmless to try).
+     */
+    private String readElfInterpreterViaReadelf(File file) {
+        if (file == null || !file.exists()) return null;
+        Process p = null;
+        try {
+            p = new ProcessBuilder("/system/bin/readelf", "-l", file.getAbsolutePath())
+                    .redirectErrorStream(true).start();
+            String out = readAll(p.getInputStream());
+            p.waitFor();
+            String marker = "Requesting program interpreter:";
+            int idx = out.indexOf(marker);
+            if (idx >= 0) {
+                String rest = out.substring(idx + marker.length()).trim();
+                int end = rest.indexOf(']');
+                if (end > 0) return rest.substring(0, end).trim();
+            }
+        } catch (Exception ignored) {
+            // readelf not present; pure-Java parsing above is authoritative.
+        } finally {
+            if (p != null) {
+                try {
+                    p.destroy();
+                } catch (Throwable ignored) {
+                    // already exited
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String readAll(InputStream in) {
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader r = new BufferedReader(
+                new InputStreamReader(in, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                sb.append(line).append("\n");
+            }
+        } catch (IOException ignored) {
+            // partial output is still useful
+        }
+        return sb.toString();
+    }
+
+    private String findElfInterpreter(File file) {
+        String interp = readElfInterpreter(file);
+        if (interp != null && !interp.isEmpty()) return interp;
+        return readElfInterpreterViaReadelf(file);
+    }
+
+    /**
+     * Locates a usable dynamic linker to launch glibc-built binaries through.
+     * Checks, in order: the ELF's own PT_INTERP path (if it exists), then the
+     * glibc linker shipped inside the extracted rootfs
+     * (usr/lib/ld-linux-aarch64.so.1 etc.), /lib/ld-linux-aarch64.so.1, and only
+     * as a last resort /system/bin/linker64 (Android's bionic linker, which cannot
+     * load glibc binaries such as libbox64.so).
+     */
+    private File findDynamicLinker(File rootfsDir, String elfInterpreter) {
+        List<File> candidates = new ArrayList<>();
+        if (elfInterpreter != null && !elfInterpreter.isEmpty()) {
+            candidates.add(new File(elfInterpreter));
+        }
+        // The rootfs glibc linker must win over /system/bin/linker64: libbox64.so
+        // is glibc-linked (needs libc.so.6 / GLIBC_* symbols), which the Android
+        // bionic linker cannot satisfy.
+        if (rootfsDir != null) {
+            candidates.add(new File(rootfsDir, "usr/lib/ld-linux-aarch64.so.1"));
+            candidates.add(new File(rootfsDir, "lib/ld-linux-aarch64.so.1"));
+            candidates.add(new File(rootfsDir, "usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"));
+        }
+        candidates.add(new File("/lib/ld-linux-aarch64.so.1"));
+        candidates.add(new File("/system/bin/linker64"));
+        candidates.add(new File("/system/lib64/ld-linux-aarch64.so.1"));
+        for (File c : candidates) {
+            if (c.exists()) {
+                log("Dynamic linker found: " + c.getAbsolutePath());
+                return c;
+            }
+        }
+        log("No usable dynamic linker found (checked PT_INTERP, rootfs "
+                + "usr/lib/ld-linux-aarch64.so.1, /lib/ld-linux-aarch64.so.1, "
+                + "/system/bin/linker64).");
+        return null;
+    }
+
+    /**
+     * Collects the library search paths used for logging and for the dynamic
+     * linker (--library-path) / LD_LIBRARY_PATH / BOX64_LD_LIBRARY_PATH: paths
+     * already present in |env|, applicationInfo.nativeLibraryDir,
+     * rootfs/usr/lib, rootfs/lib/aarch64-linux-gnu, rootfs/opt/wine/lib, ...
+     */
+    private List<String> collectLibrarySearchPaths(File rootfsDir, String[] env) {
+        List<String> paths = new ArrayList<>();
+        if (env != null) {
+            for (String kv : env) {
+                if (kv == null) continue;
+                if (kv.startsWith("LD_LIBRARY_PATH=")
+                        || kv.startsWith("BOX64_LD_LIBRARY_PATH=")) {
+                    int eq = kv.indexOf('=');
+                    for (String part : kv.substring(eq + 1).split(":")) {
+                        if (!part.isEmpty() && !paths.contains(part)) {
+                            paths.add(part);
+                        }
+                    }
+                }
+            }
+        }
+        String nativeLibDir = safeNativeLibraryDir();
+        if (!"<unavailable>".equals(nativeLibDir) && !"null".equals(nativeLibDir)
+                && !paths.contains(nativeLibDir)) {
+            paths.add(nativeLibDir);
+        }
+        if (rootfsDir != null) {
+            String base = rootfsDir.getAbsolutePath();
+            String[] rel = {
+                    "usr/lib",
+                    "lib/aarch64-linux-gnu",
+                    "usr/lib/aarch64-linux-gnu",
+                    "lib",
+                    "opt/wine/lib",
+                    "opt/wine/lib/wine"
+            };
+            for (String r : rel) {
+                String p = base + "/" + r;
+                if (!paths.contains(p)) paths.add(p);
+            }
+        }
+        return paths;
+    }
+
+    private static String joinPaths(List<String> paths) {
+        StringBuilder sb = new StringBuilder();
+        if (paths != null) {
+            for (int i = 0; i < paths.size(); i++) {
+                if (i > 0) sb.append(":");
+                sb.append(String.valueOf(paths.get(i)));
+            }
+        }
+        return sb.toString();
+    }
+
+    private String safeNativeLibraryDir() {
+        try {
+            String d = getApplicationInfo().nativeLibraryDir;
+            return d == null ? "null" : d;
+        } catch (Exception e) {
+            return "<unavailable>";
+        }
+    }
+
+    /**
+     * Logs ELF/library diagnostics after a failed ProcessBuilder.start()
+     * (e.g. error=2 / ENOENT from a missing PT_INTERP interpreter).
+     */
+    private void logLaunchFailureDiagnostics(File program, File guest, File cwd,
+                                             String[] env, IOException cause) {
+        File rootfsDir = new File(getFilesDir(), "rootfs");
+        log("--- launch failure diagnostics ---");
+        if (cause != null) {
+            log("IOException: " + cause.getMessage());
+        }
+        log("program: " + absPath(program)
+                + " exists=" + (program != null && program.exists())
+                + " executable=" + (program != null && program.canExecute())
+                + " size=" + (program != null && program.exists() ? program.length() : 0));
+        log("guest/binary: " + absPath(guest)
+                + " exists=" + (guest != null && guest.exists()));
+        log("cwd: " + absPath(cwd) + " exists=" + (cwd != null && cwd.exists()));
+        if (program != null && program.exists()) {
+            String interp = findElfInterpreter(program);
+            if (interp == null) {
+                log("ELF interpreter (PT_INTERP) of " + program.getName()
+                        + ": <unknown / not an ELF64 binary>");
+            } else {
+                log("ELF interpreter (PT_INTERP) of " + program.getName() + ": " + interp
+                        + " exists=" + new File(interp).exists());
+            }
+        }
+        log("/system/bin/linker64 exists=" + new File("/system/bin/linker64").exists()
+                + ", /lib/ld-linux-aarch64.so.1 exists="
+                + new File("/lib/ld-linux-aarch64.so.1").exists());
+        if (guest != null && guest.exists()) {
+            String guestInterp = findElfInterpreter(guest);
+            if (guestInterp != null) {
+                log("ELF interpreter (PT_INTERP) of " + guest.getName()
+                        + ": " + guestInterp);
+            }
+        }
+        List<String> libPaths = collectLibrarySearchPaths(rootfsDir, env);
+        log("Library search paths (LD_LIBRARY_PATH / BOX64_LD_LIBRARY_PATH): "
+                + joinPaths(libPaths));
+        log("applicationInfo.nativeLibraryDir=" + safeNativeLibraryDir());
+        log("rootfsDir=" + rootfsDir.getAbsolutePath() + " exists=" + rootfsDir.exists());
+        log("--- end launch failure diagnostics ---");
+    }
+
+    // ---------------------------------------------------------------------
+    // Process start + output capture
+    // ---------------------------------------------------------------------
+
+    /** Starts |cmd| in |cwd| with the given KEY=value |env| entries. */
+    private Process startProcess(List<String> cmd, File cwd, String[] env) throws IOException {
         ProcessBuilder pb = new ProcessBuilder(cmd);
         if (cwd != null) {
             pb.directory(cwd);
         }
-        pb.redirectErrorStream(true);
-        for (String kv : env) {
-            int idx = kv.indexOf('=');
-            if (idx > 0) {
-                pb.environment().put(kv.substring(0, idx), kv.substring(idx + 1));
+        pb.redirectErrorStream(false);
+        if (env != null) {
+            for (String kv : env) {
+                if (kv == null) continue;
+                int idx = kv.indexOf('=');
+                if (idx > 0) {
+                    pb.environment().put(kv.substring(0, idx), kv.substring(idx + 1));
+                }
             }
         }
-        Process p = pb.start();
+        return pb.start();
+    }
 
-        // Stream output to both screen and log file.
-        BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
-        String line;
-        while ((line = r.readLine()) != null) {
-            log("  " + line);
+    /**
+     * Retries a failed launch through the dynamic linker:
+     *   &lt;linker&gt; --library-path &lt;libs&gt; &lt;original command...&gt;
+     * This is required when libbox64.so's PT_INTERP points at a path that does
+     * not exist on the device (e.g. /data/data/com.winlator/files/rootfs/lib/
+     * ld-linux-aarch64.so.1), which makes execve fail with error=2 / ENOENT.
+     * Returns null when no usable linker is found.
+     */
+    private Process startProcessViaDynamicLinker(List<String> cmd, File cwd, String[] env)
+            throws IOException {
+        if (cmd == null || cmd.isEmpty()) return null;
+        File rootfsDir = new File(getFilesDir(), "rootfs");
+        File program = null;
+        try {
+            program = new File(cmd.get(0));
+        } catch (Exception ignored) {
+            // fall through with program == null
         }
-        int code = p.waitFor();
-        log(binary.getName() + " exited with code " + code);
+        String interp = program != null ? findElfInterpreter(program) : null;
+        File linker = findDynamicLinker(rootfsDir, interp);
+        if (linker == null) {
+            log("Cannot retry via dynamic linker: no usable linker found.");
+            return null;
+        }
+        List<String> libPaths = collectLibrarySearchPaths(rootfsDir, env);
+        String libPath = joinPaths(libPaths);
+        List<String> newCmd = new ArrayList<>();
+        newCmd.add(linker.getAbsolutePath());
+        newCmd.add("--library-path");
+        newCmd.add(libPath);
+        newCmd.addAll(cmd);
+        log("Retrying via dynamic linker: " + joinCommand(newCmd));
+        // Merge the library search path into the environment as well, so nested
+        // loaders (Box64's own LD_LIBRARY_PATH handling) also find the glibc libs.
+        List<String> merged = new ArrayList<>();
+        boolean hasLd = false;
+        boolean hasBox = false;
+        if (env != null) {
+            for (String kv : env) {
+                if (kv == null) continue;
+                if (kv.startsWith("LD_LIBRARY_PATH=")) hasLd = true;
+                if (kv.startsWith("BOX64_LD_LIBRARY_PATH=")) hasBox = true;
+                merged.add(kv);
+            }
+        }
+        if (!hasLd) merged.add("LD_LIBRARY_PATH=" + libPath);
+        if (!hasBox) merged.add("BOX64_LD_LIBRARY_PATH=" + libPath);
+        return startProcess(newCmd, cwd, merged.toArray(new String[0]));
+    }
+
+    /**
+     * Starts a long-running child (e.g. the X server) without waiting for it to exit.
+     * On an IOException from start() (e.g. error=2 from a missing PT_INTERP
+     * interpreter), logs ELF/library diagnostics and retries through the dynamic
+     * linker, exactly like launchAndLog().
+     */
+    private Process startDetached(List<String> cmd, File cwd, String[] env) throws IOException {
+        ensureWorkingDir(cwd);
+        try {
+            return startProcess(cmd, cwd, env);
+        } catch (IOException e) {
+            log("start() failed for [" + joinCommand(cmd) + "]: " + e.getMessage());
+            File program = cmd.isEmpty() ? null : new File(cmd.get(0));
+            File guest = cmd.size() > 1 ? new File(cmd.get(1)) : null;
+            logLaunchFailureDiagnostics(program, guest, cwd, env, e);
+            Process viaLinker = null;
+            try {
+                viaLinker = startProcessViaDynamicLinker(cmd, cwd, env);
+            } catch (IOException e2) {
+                log("Dynamic linker retry also failed: " + e2.getMessage());
+            }
+            if (viaLinker == null) {
+                flushLogsToLogsEra();
+                throw e;
+            }
+            log("Dynamic linker retry started for [" + joinCommand(cmd) + "].");
+            return viaLinker;
+        }
+    }
+
+    /**
+     * Runs |p| to completion, printing every stdout line, every stderr line and
+     * the exit code to the log. Returns the exit code.
+     */
+    private int executeAndLog(Process p, String label) throws Exception {
+        Thread outReader = new Thread(() -> {
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(
+                    p.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    log("STDOUT: " + line);
+                }
+            } catch (IOException ignored) {
+                // stream closed on process exit
+            }
+        }, "ProcStdout");
+        Thread errReader = new Thread(() -> {
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(
+                    p.getErrorStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    log("STDERR: " + line);
+                }
+            } catch (IOException ignored) {
+                // stream closed on process exit
+            }
+        }, "ProcStderr");
+        outReader.start();
+        errReader.start();
+        int code;
+        try {
+            code = p.waitFor();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
+        }
+        try {
+            outReader.join(5000);
+            errReader.join(5000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        log("Command: " + label);
+        log("Exit code: " + code);
+        return code;
+    }
+
+    /**
+     * Starts |cmd| in |cwd| with |env|, and on success prints the full stdout,
+     * stderr and exit code. If start() throws (e.g. error=2), logs ELF/library
+     * diagnostics and retries through the dynamic linker. Flushes the log to
+     * logsEra.txt whenever the command exits non-zero or throws.
+     * Returns the exit code.
+     */
+    private int launchAndLog(List<String> cmd, File cwd, String[] env, String label)
+            throws Exception {
+        ensureWorkingDir(cwd);
+        Process p;
+        try {
+            p = startProcess(cmd, cwd, env);
+        } catch (IOException e) {
+            log("ProcessBuilder.start() failed for " + label + " [" + joinCommand(cmd)
+                    + "]: " + e.getMessage());
+            log("  error=2 (No such file or directory) usually means the ELF PT_INTERP "
+                    + "interpreter is missing; collecting diagnostics and retrying via "
+                    + "the dynamic linker...");
+            File program = cmd.isEmpty() ? null : new File(cmd.get(0));
+            File guest = cmd.size() > 1 ? new File(cmd.get(1)) : null;
+            logLaunchFailureDiagnostics(program, guest, cwd, env, e);
+            Process viaLinker = null;
+            try {
+                viaLinker = startProcessViaDynamicLinker(cmd, cwd, env);
+            } catch (IOException e2) {
+                log("Dynamic linker retry also failed: " + e2.getMessage());
+            }
+            if (viaLinker == null) {
+                flushLogsToLogsEra();
+                throw e;
+            }
+            p = viaLinker;
+            log("Dynamic linker retry started successfully for " + label + ".");
+        }
+        int code;
+        try {
+            code = executeAndLog(p, label + " [" + joinCommand(cmd) + "]");
+        } catch (Throwable t) {
+            log(label + " threw: " + t);
+            flushLogsToLogsEra();
+            if (t instanceof Exception) {
+                throw (Exception) t;
+            }
+            throw new RuntimeException(t);
+        }
+        if (code != 0) {
+            log("WARNING: " + label + " exited with non-zero code " + code);
+            flushLogsToLogsEra();
+        }
+        return code;
+    }
+
+    private void runCommand(File box64, File binary, File cwd, String[] env) throws Exception {
+        runCommand(box64, binary, cwd, env, new String[0]);
+    }
+
+    /**
+     * Runs [box64, binary, args...] with the given environment.
+     * Ensures the working directory exists before start(), prints the full
+     * stdout, stderr and exit code, and flushes the log to logsEra.txt whenever
+     * the command exits non-zero or throws.
+     */
+    private void runCommand(File box64, File binary, File cwd, String[] env,
+                            String[] extraArgs) throws Exception {
+        File workDir = ensureWorkingDir(cwd);
+        log("runCommand: binary=" + absPath(binary)
+                + " exists=" + (binary != null && binary.exists())
+                + " executable=" + (binary != null && binary.canExecute())
+                + " size=" + (binary != null && binary.exists() ? binary.length() : 0));
+        log("  cwd=" + absPath(cwd) + " exists=" + (cwd != null && cwd.exists()));
+        log("  box64=" + absPath(box64) + " exists=" + (box64 != null && box64.exists())
+                + " executable=" + (box64 != null && box64.canExecute()));
+
+        List<String> cmd = new ArrayList<>();
+        cmd.add(absPath(box64));
+        cmd.add(absPath(binary));
+        for (String arg : extraArgs) {
+            cmd.add(arg);
+        }
+        launchAndLog(cmd, workDir, env,
+                "box64 " + (binary != null ? binary.getName() : "<binary>"));
+    }
+
+    // ---------------------------------------------------------------------
+    // Wine environment auto-detection
+    // ---------------------------------------------------------------------
+
+    /** Configurable WINEDEBUG (SharedPreferences PREFS_WINE_DEBUG, default "-all"). */
+    private String getWineDebugSetting() {
+        String v = null;
+        try {
+            SharedPreferences p = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            if (p != null) v = p.getString(PREFS_WINE_DEBUG, DEFAULT_WINEDEBUG);
+        } catch (Throwable ignored) {
+            // fall through to the default
+        }
+        return (v == null || v.isEmpty()) ? DEFAULT_WINEDEBUG : v;
+    }
+
+    private static boolean has32BitWineLibs(File rootfsDir) {
+        if (rootfsDir == null) return false;
+        return new File(rootfsDir, "opt/wine/lib/wine/i386-windows").exists()
+                || new File(rootfsDir, "opt/wine/lib/wine/wow64").exists();
+    }
+
+    /**
+     * Auto-detects the Wine architecture (win64 vs win32) from the binaries in
+     * the rootfs: prefer wine64, otherwise wine + 32-bit libs -&gt; win32.
+     */
+    private String detectWineArch(File rootfsDir) {
+        if (findWineBinary(rootfsDir, "wine64", MAX_SEARCH_DEPTH) != null) return "win64";
+        if (findWineBinary(rootfsDir, "wine", MAX_SEARCH_DEPTH) != null
+                && has32BitWineLibs(rootfsDir)) {
+            return "win32";
+        }
+        return "win64";
+    }
+
+    /** Auto-detects the Wine command (wine64 preferred, then wine). */
+    private File detectWineBinary(File rootfsDir) {
+        File wine64 = findWineBinary(rootfsDir, "wine64", MAX_SEARCH_DEPTH);
+        if (wine64 != null) {
+            log("Detected wine64: " + wine64.getAbsolutePath());
+            return wine64;
+        }
+        File wine = findWineBinary(rootfsDir, "wine", MAX_SEARCH_DEPTH);
+        if (wine != null) {
+            log("Detected wine: " + wine.getAbsolutePath());
+            return wine;
+        }
+        File standard = new File(rootfsDir, "opt/wine/bin/wine");
+        log("Wine binaries (wine64/wine) not auto-detected; assuming: "
+                + standard.getAbsolutePath());
+        return standard;
+    }
+
+    /** Auto-detects wineserver inside the rootfs (may be null). */
+    private File detectWineserver(File rootfsDir) {
+        File ws = findWineBinary(rootfsDir, "wineserver", MAX_SEARCH_DEPTH);
+        if (ws == null) {
+            File std = new File(rootfsDir, "opt/wine/bin/wineserver");
+            if (std.exists()) ws = std;
+        }
+        if (ws != null) {
+            log("Detected wineserver: " + ws.getAbsolutePath());
+        } else {
+            log("wineserver not found in rootfs (Wine will manage its own server).");
+        }
+        return ws;
+    }
+
+    /**
+     * Sets a clean Wine runtime environment into |env|:
+     *   WINEPREFIX (auto-detected from the process env, else |winePrefix|)
+     *   WINEARCH   (win64, or win32 when a 32-bit Wine is detected)
+     *   WINEDEBUG  ("-all" by default, configurable via SharedPreferences)
+     *   DISPLAY=:0, HOME, TMPDIR
+     * Call before every wineboot / Era.exe launch.
+     */
+    private void applyWineRuntimeEnvironment(Map<String, String> env, File rootfsDir,
+                                             File winePrefix, boolean is64Bit) {
+        if (env == null) return;
+        // WINEPREFIX: prefer an already-set environment value, else the prefix dir.
+        String prefix = System.getenv("WINEPREFIX");
+        if (prefix == null || prefix.isEmpty()) {
+            prefix = winePrefix != null ? winePrefix.getAbsolutePath()
+                    : new File(getFilesDir(), "wineprefix").getAbsolutePath();
+        }
+        // The working directory (Wine prefix) must exist before start().
+        ensureWorkingDir(new File(prefix));
+
+        String arch = System.getenv("WINEARCH");
+        if (arch == null || arch.isEmpty()) {
+            arch = is64Bit ? "win64" : detectWineArch(rootfsDir);
+        }
+        String dbg = System.getenv("WINEDEBUG");
+        if (dbg == null || dbg.isEmpty()) {
+            dbg = getWineDebugSetting();
+        }
+        File tmpDir = ensureWorkingDir(new File(getFilesDir(), "tmp"));
+
+        env.put("WINEPREFIX", prefix);
+        env.put("WINEARCH", arch);
+        env.put("WINEDEBUG", dbg);
+        env.put("DISPLAY", ":0");
+        env.put("HOME", getFilesDir().getAbsolutePath());
+        if (tmpDir != null) {
+            env.put("TMPDIR", tmpDir.getAbsolutePath());
+        }
+        log("Wine env: WINEPREFIX=" + prefix + " WINEARCH=" + arch
+                + " WINEDEBUG=" + dbg + " DISPLAY=:0 HOME=" + getFilesDir().getAbsolutePath()
+                + " TMPDIR=" + (tmpDir != null ? tmpDir.getAbsolutePath() : "<unset>"));
+    }
+
+    private static String[] envMapToArray(Map<String, String> map) {
+        if (map == null) return new String[0];
+        String[] arr = new String[map.size()];
+        int i = 0;
+        for (Map.Entry<String, String> e : map.entrySet()) {
+            arr[i++] = e.getKey() + "=" + (e.getValue() == null ? "" : e.getValue());
+        }
+        return arr;
     }
 
     private boolean assetExists(String name) {
@@ -1642,11 +2294,13 @@ public class MainActivity extends Activity {
         return null;
     }
 
-    private void log(String message) {
+    // Synchronized: stdout/stderr reader threads from executeAndLog() also call log().
+    private synchronized void log(String message) {
         Log.d("MainActivity", message);
         logBuilder.append(message).append("\n");
         crashLogBuffer.add(message);
-        runOnUiThread(() -> logText.setText(logBuilder.toString()));
+        final String snapshot = logBuilder.toString();
+        runOnUiThread(() -> logText.setText(snapshot));
         logToFile(message);
     }
 

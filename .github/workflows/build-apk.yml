@@ -64,6 +64,27 @@ jobs:
           fi
           echo "DXVK present."
 
+      - name: Inspect libbox64.so ELF interpreter (PT_INTERP)
+        run: |
+          set -e
+          LIB="graal_era_android/app/src/main/jniLibs/arm64-v8a/libbox64.so"
+          command -v readelf >/dev/null 2>&1 || { sudo apt-get update -y && sudo apt-get install -y binutils; }
+          echo "=== readelf -l ${LIB} (program headers) ==="
+          readelf -l "$LIB" | grep -A1 'INTERP' || true
+          echo "=== readelf -d ${LIB} (NEEDED / RUNPATH) ==="
+          readelf -d "$LIB" | grep -E 'NEEDED|RUNPATH|RPATH' || true
+          INTERP="$(readelf -l "$LIB" | sed -n 's/.*Requesting program interpreter: //p' | sed 's/\].*//')"
+          if [ -n "$INTERP" ]; then
+            echo "PT_INTERP=${INTERP}"
+            if [ ! -e "$INTERP" ]; then
+              echo "::warning::libbox64.so PT_INTERP (${INTERP}) does not exist on the device; MainActivity launches it via the dynamic-linker fallback (rootfs usr/lib/ld-linux-aarch64.so.1 with --library-path). See the logsEra.txt launch-failure diagnostics."
+            else
+              echo "PT_INTERP exists on this host."
+            fi
+          else
+            echo "No PT_INTERP segment found in libbox64.so (statically linked or no interpreter)."
+          fi
+
       # Convert every committed .tzst (zstd tar) archive into plain .tar
       # so the app can extract them directly from assets.
       # AAPT2 decompresses .gz content during APK packaging, so .tar.gz files
@@ -110,6 +131,25 @@ jobs:
           tar -tf "$ASSETS_DIR/rootfs.tar" | grep -E '/bin/' | head -30 || true
           echo "Rootfs archive opt/wine/bin/ contents:"
           tar -tf "$ASSETS_DIR/rootfs.tar" | grep -E 'opt/wine.*/bin/' | head -30 || true
+
+      - name: Verify rootfs contains glibc dynamic linker and libraries
+        run: |
+          set -e
+          ASSETS_DIR="graal_era_android/app/src/main/assets"
+          ROOTFS_TAR="$ASSETS_DIR/rootfs.tar"
+          echo "Checking ${ROOTFS_TAR} for the aarch64 glibc linker/libraries (needed to run the glibc-built libbox64.so on Android)..."
+          tar -tf "$ROOTFS_TAR" > /tmp/rootfs.list
+          FAIL=0
+          for f in "usr/lib/ld-linux-aarch64.so.1" "usr/lib/libc.so.6" "usr/lib/libm.so.6" "usr/lib/libresolv.so.2"; do
+            if grep -qF "$f" /tmp/rootfs.list; then
+              echo "  OK: $f"
+            else
+              echo "::error::rootfs.tar is missing ${f} (required to run glibc-built libbox64.so on Android)"
+              FAIL=1
+            fi
+          done
+          if [ "$FAIL" -ne 0 ]; then exit 1; fi
+          echo "rootfs dynamic linker + glibc libraries verified."
 
       - name: Make gradlew executable
         run: cd graal_era_android && chmod +x ./gradlew
