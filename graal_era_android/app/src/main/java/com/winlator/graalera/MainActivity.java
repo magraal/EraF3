@@ -1,17 +1,25 @@
 package com.winlator.graalera;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ConfigurationInfo;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.opengl.EGL14;
+import android.opengl.EGLConfig;
+import android.opengl.EGLContext;
+import android.opengl.EGLDisplay;
+import android.opengl.EGLSurface;
+import android.opengl.GLES20;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.DocumentsContract;
@@ -22,11 +30,15 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.View;
 import android.view.ViewGroup;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -66,16 +78,23 @@ import java.util.concurrent.locks.ReentrantLock;
  *      Re-extract" button) to wipe and re-extract the runtime.
  *   5. Request storage permissions.
  *   6. First-boot runtime setup:
+ *        - read Era.exe's PE header (32-bit PE32 vs 64-bit PE32+) and detect
+ *          the GPU (GL_RENDERER/GL_VENDOR + Build fields), logging both
  *        - extract rootfs (Wine + X11 libs) from assets into filesDir
  *        - dynamically discover wineboot, wine, wine64, wineserver in rootfs
- *        - initialize WINEPREFIX (wineboot) with guard against double-run
- *        - install DXVK DLLs into the prefix
- *        - start the X11 display server on DISPLAY=:0
+ *        - initialize WINEPREFIX (wineboot) with guard against double-run,
+ *          WINEARCH chosen WoW64-aware from the PE architecture
+ *        - prepare the GPU-aware graphics driver (Adreno: Turnip; Mali/other:
+ *          WineD3D by default, PanVK/Vortek selectable) and DXVK 1.10.3
+ *        - install the Goldberg Steam emulator + steam_appid.txt (2358050)
+ *          so the Steam release initializes without a Steam client
+ *        - best-effort Wine audio (winealsa; never blocks startup)
+ *        - start the X11 display server on DISPLAY=:0 at 1280x720
  *   7. Launch Era.exe via libbox64.so + Wine with a clean environment
- *      (WINEPREFIX/WINEARCH/WINEDEBUG/DISPLAY/HOME/TMPDIR auto-detected),
- *      printing the full stdout, stderr and exit code of every command and
- *      flushing logsEra.txt on any non-zero exit; WINEDLLOVERRIDES fallback
- *      to WineD3D.
+ *      (WINEPREFIX/WINEARCH/WINEDEBUG/DISPLAY/HOME/TMPDIR auto-detected,
+ *      Box64 dynarec flags, WINEESYNC), printing the full stdout, stderr and
+ *      exit code of every command and flushing logsEra.txt on any non-zero
+ *      exit; WINEDLLOVERRIDES fallback to WineD3D.
  *   8. libbox64.so is glibc-built, so when its PT_INTERP does not exist on the
  *      device (ProcessBuilder.start() -> error=2, No such file or directory),
  *      log ELF/library diagnostics and retry through the rootfs dynamic linker
@@ -96,7 +115,6 @@ public class MainActivity extends Activity {
 
     // Assets bundled in the APK (plain .tar, produced by CI from committed .tzst).
     private static final String ROOTFS_ASSET = "rootfs.tar";
-    private static final String DXVK_ASSET = "dxvk.tar";
 
     private static final int MAX_SEARCH_DEPTH = 5;
     private static final int MAX_TREE_DEPTH = 3;
@@ -105,9 +123,42 @@ public class MainActivity extends Activity {
     private static final String PREFS_GAME_PATH = "selected_game_path";
     private static final String PREFS_GAME_DIR = "selected_game_dir";
     private static final String PREFS_WINE_DEBUG = "wine_debug_mode";
+    private static final String PREFS_GRAPHICS_DRIVER = "graphics_driver";
 
     /** Default WINEDEBUG value used when the user has not configured one. */
-    private static final String DEFAULT_WINEDEBUG = "-all";
+    private static final String DEFAULT_WINEDEBUG = "err+all";
+
+    /** GraalOnline Era (Steam) App ID, written to steam_appid.txt when missing. */
+    private static final String STEAM_APP_ID = "2358050";
+
+    /** Bundled Goldberg Steam Emulator DLLs (assets/steam_emu/). */
+    private static final String STEAM_EMU_ASSET_DIR = "steam_emu";
+
+    /** DXVK asset candidates in preference order (1.10.3 first, then the legacy rename). */
+    private static final String[] DXVK_ASSET_CANDIDATES = {
+            "dxwrapper/dxvk-1.10.3.tar",
+            "dxvk.tar",
+            "dxwrapper/dxvk-2.4.1.tar"
+    };
+
+    // Graphics drivers. Assets live in assets/graphics_driver/<name>-<ver>.tar
+    // (CI converts the committed .tzst archives to plain .tar). PanVK is the
+    // open-source Vulkan driver for Mali GPUs; it activates automatically as
+    // soon as a panvk*.tar asset is bundled - until then Vortek (Vulkan over
+    // GLES, also bundled) is the Mali default.
+    private static final String DRIVER_PANVK = "panvk";
+    private static final String DRIVER_VORTEK = "vortek";
+    private static final String DRIVER_TURNIP = "turnip";
+    private static final String DRIVER_VIRGL = "virgl";
+    private static final String DRIVER_ZINK = "zink";
+    private static final String DRIVER_GLADIO = "gladio";
+    private static final String DRIVER_WINED3D = "wined3d";
+
+    /** All selectable graphics drivers, in launcher display order. */
+    private static final String[] GRAPHICS_DRIVER_IDS = {
+            DRIVER_PANVK, DRIVER_VORTEK, DRIVER_TURNIP,
+            DRIVER_VIRGL, DRIVER_ZINK, DRIVER_GLADIO, DRIVER_WINED3D
+    };
 
     private SurfaceView surfaceView;
     private ScrollView logScroll;
@@ -126,6 +177,51 @@ public class MainActivity extends Activity {
 
     // Set by the launcher's "Reset Prefix / Re-extract" button; consumed by runRuntime().
     private volatile boolean resetRuntimeRequested = false;
+
+    /** Resolved + prepared graphics driver for the current launch (see prepareGraphicsDriver). */
+    private volatile GraphicsDriverSelection graphicsDriver;
+
+    /** A prepared graphics driver: which one, and where its ICD / libraries live. */
+    private static final class GraphicsDriverSelection {
+        String id = DRIVER_WINED3D;
+        boolean vulkan = false;
+        String icdJsonPath = null;  // Vulkan drivers only (VK_ICD_FILENAMES)
+        String libDir = null;       // driver usr/lib dir, prepended to the library path
+    }
+
+    /** Detected GPU facts (see detectGpu). */
+    private static final class GpuInfo {
+        String renderer = "<unavailable>";
+        String vendor = "<unavailable>";
+        String glVersion = "<unavailable>";
+        String glEsVersion = "<unavailable>";
+        String hardware = "unknown";
+        String socModel = "unknown";
+        String socManufacturer = "unknown";
+        String manufacturer = "unknown";
+        String model = "unknown";
+        String classification = "other"; // Adreno / Mali-Immortalis / Xclipse / other
+    }
+
+    /** PE header facts about Era.exe (machine type + bitness). */
+    private static final class PeInfo {
+        boolean valid = false;
+        int machine = 0;
+        boolean is64 = false;
+        String description = "<unreadable>";
+    }
+
+    /** Cached GPU detection result (see detectGpu). */
+    private volatile GpuInfo gpuInfo;
+
+    /** PE architecture of the selected Era.exe (see readPeInfo). */
+    private volatile PeInfo exePeInfo;
+
+    /** Resolved WINEARCH for the prefix ("win64"/"win32"), see resolveWineArch. */
+    private volatile String resolvedWineArch;
+
+    /** True when the Goldberg Steam Emulator DLLs were installed in the game folder. */
+    private volatile boolean steamEmuActive = false;
 
     // Launcher UI
     private FrameLayout launcherPanel;
@@ -344,6 +440,69 @@ public class MainActivity extends Activity {
             resetButton.setText("Reset Prefix / Re-extract");
             resetButton.setOnClickListener(v -> resetRuntimeAndRerun());
             panel.addView(resetButton, btnParams);
+
+            // Graphics driver selector (PanVK / Vortek / Turnip / GL / WineD3D).
+            // PanVK (Mali Vulkan) activates automatically once a panvk*.tar asset
+            // is bundled in assets/graphics_driver/; until then Vortek is used.
+            TextView driverLabel = new TextView(this);
+            driverLabel.setText("Graphics driver:");
+            driverLabel.setTextSize(14);
+            driverLabel.setTextColor(0xFFFFFFFF);
+            driverLabel.setGravity(Gravity.CENTER);
+            driverLabel.setPadding(0, 16, 0, 0);
+            panel.addView(driverLabel, btnParams);
+
+            // Detect/log the GPU up front so the selector can default GPU-aware.
+            detectGpu();
+
+            final Spinner driverSpinner = new Spinner(this);
+            final List<String> driverLabels = new ArrayList<>();
+            for (String driverId : GRAPHICS_DRIVER_IDS) {
+                driverLabels.add(graphicsDriverLabel(driverId));
+            }
+            ArrayAdapter<String> driverAdapter = new ArrayAdapter<>(this,
+                    android.R.layout.simple_spinner_item, driverLabels);
+            driverAdapter.setDropDownViewResource(
+                    android.R.layout.simple_spinner_dropdown_item);
+            driverSpinner.setAdapter(driverAdapter);
+            // Preselect the currently resolved driver (saved choice, else auto).
+            String initialDriver = resolveGraphicsDriverId(getRequestedGraphicsDriverId());
+            for (int i = 0; i < GRAPHICS_DRIVER_IDS.length; i++) {
+                if (GRAPHICS_DRIVER_IDS[i].equals(initialDriver)) {
+                    driverSpinner.setSelection(i);
+                    break;
+                }
+            }
+            driverSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                @Override
+                public void onItemSelected(AdapterView<?> parent, View view, int position,
+                                           long id) {
+                    if (position < 0 || position >= GRAPHICS_DRIVER_IDS.length) return;
+                    String chosen = GRAPHICS_DRIVER_IDS[position];
+                    try {
+                        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                .edit()
+                                .putString(PREFS_GRAPHICS_DRIVER, chosen)
+                                .apply();
+                    } catch (Throwable ignored) {
+                        // prefs are best-effort; the launch log still records the choice
+                    }
+                    log("Graphics driver selected: " + chosen
+                            + " (" + driverLabels.get(position) + ")");
+                    if (DRIVER_PANVK.equals(chosen) && !isDriverInstalled(chosen)) {
+                        log("NOTE: PanVK is not bundled yet - add assets/graphics_driver/"
+                                + "panvk*.tzst (CI converts it to .tar), then select "
+                                + "PanVK for the Vulkan path (DXVK 1.10.3). On Mali the "
+                                + "default is WineD3D; Vortek also works as Vulkan/GLES.");
+                    }
+                }
+
+                @Override
+                public void onNothingSelected(AdapterView<?> parent) {
+                    // keep the previous selection
+                }
+            });
+            panel.addView(driverSpinner, btnParams);
 
             updateGamePathDisplay();
         });
@@ -853,6 +1012,16 @@ public class MainActivity extends Activity {
         }
         log("Found " + GAME_EXE_NAME + ": " + exe.getAbsolutePath());
 
+        // Era.exe PE architecture (32-bit PE32 0x014c vs 64-bit PE32+ 0x8664):
+        // logged to screen + logsEra.txt; drives WINEARCH and the steam_api DLL.
+        PeInfo pe = readPeInfo(exe);
+        exePeInfo = pe;
+        log(GAME_EXE_NAME + " PE architecture: " + pe.description);
+
+        // GPU detection (GL_RENDERER/GL_VENDOR + Build fields) -> logsEra.txt.
+        // Drives the GPU-aware graphics driver resolution in prepareGraphicsDriver().
+        detectGpu();
+
         // Wrap entire pipeline in try/catch to log full stack trace.
         try {
             // 1) Runtime extraction (rootfs + DXVK).
@@ -861,10 +1030,33 @@ public class MainActivity extends Activity {
             // 2) Prepare Box64 runtime (jniLibs).
             File box64 = prepareBox64FromJniLibs();
 
-            // 3) Initialize WINEPREFIX and install DXVK (guarded against double-run).
+            // 2b) WoW64-aware WINEARCH for the prefix (win64 unless a 32-bit exe
+            //     meets a Wine without WoW64 support).
+            resolvedWineArch = resolveWineArch(rootfsDir, pe);
+
+            // 3) Initialize WINEPREFIX (guarded against double-run).
             File winePrefix = prepareWinePrefix(rootfsDir, box64);
 
-            // 4) Start the X11 display server on DISPLAY=:0.
+            // 3b) Prepare the selected graphics driver (PanVK/Vortek/Turnip/GL).
+            //     For Vulkan drivers, also install DXVK into the prefix so the
+            //     game renders D3D -> Vulkan -> PanVK/Vortek/Turnip.
+            GraphicsDriverSelection gd = prepareGraphicsDriver(rootfsDir);
+            if (gd != null && gd.vulkan) {
+                try {
+                    installDxvk(rootfsDir, winePrefix);
+                } catch (Throwable t) {
+                    log("DXVK install failed; will fall back to WineD3D: " + t.getMessage());
+                }
+            }
+
+            // 3c) Steam emulator: steam_appid.txt + Goldberg steam_api DLLs so the
+            //     Steam release of Era.exe initializes without a Steam client.
+            prepareSteamEmulator(gameDir, pe);
+
+            // 3d) Best-effort Wine audio (winealsa.drv; never blocks startup).
+            configureWineAudio(rootfsDir, box64, winePrefix);
+
+            // 4) Start the X11 display server on DISPLAY=:0 (1280x720).
             startXServer(rootfsDir, box64);
 
             // 5) Launch the game.
@@ -906,12 +1098,17 @@ public class MainActivity extends Activity {
     }
 
     private void wipeRuntime() {
-        log("Wiping runtime files (rootfs + wineprefix)...");
+        log("Wiping runtime files (rootfs + wineprefix + drivers + dxvk)...");
         File rootfsDir = new File(getFilesDir(), "rootfs");
         File winePrefix = new File(getFilesDir(), "wineprefix");
+        File driversDir = new File(getFilesDir(), "drivers");
+        File dxvkDir = new File(getFilesDir(), "dxvk");
         deleteDirectory(rootfsDir);
         deleteDirectory(winePrefix);
+        deleteDirectory(driversDir);
+        deleteDirectory(dxvkDir);
         winePrefixDone = false;
+        graphicsDriver = null;
         log("Runtime files wiped.");
     }
 
@@ -1058,8 +1255,9 @@ public class MainActivity extends Activity {
 
             String libPath = joinPaths(collectLibrarySearchPaths(rootfsDir, new String[0]));
 
-            // Determine WINEDLLOVERRIDES based on DXVK availability.
-            String winedllOverrides = determineWineDllOverrides();
+            // WINEDLLOVERRIDES for wineboot (built-in WineD3D; the game launch
+            // recomputes this with the prepared driver + Steam emulator state).
+            String winedllOverrides = buildDllOverrides(null, false);
 
             // Clean Wine environment before running wineboot:
             // WINEPREFIX, WINEARCH, WINEDEBUG, DISPLAY=:0, HOME, TMPDIR (+ library path).
@@ -1067,6 +1265,7 @@ public class MainActivity extends Activity {
             Map<String, String> wineEnv = new LinkedHashMap<>(System.getenv());
             applyWineRuntimeEnvironment(wineEnv, rootfsDir, winePrefix,
                     "win64".equals(detectWineArch(rootfsDir)));
+            applyBox64DynarecFlags(wineEnv);
             wineEnv.put("LD_LIBRARY_PATH", libPath);
             wineEnv.put("BOX64_LD_LIBRARY_PATH", libPath);
             wineEnv.put("WINEDLLOVERRIDES", winedllOverrides);
@@ -1104,19 +1303,33 @@ public class MainActivity extends Activity {
         }
     }
 
-    private String determineWineDllOverrides() {
-        // Check if DXVK DLLs were installed into the prefix.
-        File winePrefix = new File(getFilesDir(), "wineprefix");
-        File system32 = new File(winePrefix, "drive_c/windows/system32");
-        boolean dxvkPresent = new File(system32, "d3d11.dll").exists()
+    /** Whether DXVK DLLs are present in the Wine prefix's system32. */
+    private boolean isDxvkInstalledInPrefix() {
+        File system32 = new File(new File(getFilesDir(), "wineprefix"),
+                "drive_c/windows/system32");
+        return new File(system32, "d3d9.dll").exists()
+                || new File(system32, "d3d11.dll").exists()
                 || new File(system32, "dxgi.dll").exists();
+    }
 
-        if (dxvkPresent) {
-            return "d3d9,d3d11,dxgi=n,b";
-        } else {
-            log("DXVK DLLs not found in prefix; falling back to WineD3D.");
-            return ""; // Let Wine use its built-in WineD3D
+    /**
+     * Builds the WINEDLLOVERRIDES string for a launch:
+     *  - steam_api,steam_api64=n,b  when the Goldberg emulator was installed;
+     *  - d3d9,dxgi=n,b               for Vulkan drivers with DXVK installed
+     *                                 (Turnip/Adreno, PanVK/Vortek system Vulkan);
+     *  - d3d9=b                      otherwise (built-in WineD3D, OpenGL backend).
+     */
+    private String buildDllOverrides(GraphicsDriverSelection gd, boolean steamActive) {
+        List<String> groups = new ArrayList<>();
+        if (steamActive) {
+            groups.add("steam_api,steam_api64=n,b");
         }
+        if (gd != null && gd.vulkan && isDxvkInstalledInPrefix()) {
+            groups.add("d3d9,dxgi=n,b"); // DXVK 1.10.3 (native)
+        } else {
+            groups.add("d3d9=b"); // WineD3D built-in
+        }
+        return String.join(";", groups);
     }
 
     private File findWineBinary(File rootfs, String name, int maxDepth) {
@@ -1175,54 +1388,48 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * Installs DXVK into the Wine prefix. Prefers DXVK 1.10.3 (bundled for
+     * Turnip/Adreno and for the PanVK/Vortek Vulkan path) and handles both its
+     * flat system32/+syswow64/ layout and the older x64/+x32/ layout.
+     */
     private void installDxvk(File rootfsDir, File winePrefix) throws IOException {
         File dxvkDir = new File(getFilesDir(), "dxvk");
         File system32 = new File(winePrefix, "drive_c/windows/system32");
         File syswow64 = new File(winePrefix, "drive_c/windows/syswow64");
 
         File marker = new File(dxvkDir, ".installed");
-        if (marker.exists()) {
+        // Also verify the DLLs are actually in the (possibly re-created) prefix,
+        // so a prefix wipe/reset does not leave us thinking DXVK is installed.
+        if (marker.exists() && new File(system32, "d3d11.dll").exists()) {
             log("DXVK already installed.");
             return;
         }
 
-        if (!assetExists(DXVK_ASSET)) {
-            log("WARNING: " + DXVK_ASSET + " not in assets; skipping DXVK install "
-                    + "(falling back to WineD3D).");
+        String dxvkAsset = null;
+        for (String candidate : DXVK_ASSET_CANDIDATES) {
+            if (assetExists(candidate)) {
+                dxvkAsset = candidate;
+                break;
+            }
+        }
+        if (dxvkAsset == null) {
+            log("WARNING: no DXVK asset found in APK assets (tried "
+                    + Arrays.toString(DXVK_ASSET_CANDIDATES)
+                    + "); skipping DXVK install (falling back to WineD3D).");
             return;
         }
 
-        log("Extracting DXVK...");
+        log("Extracting DXVK from " + dxvkAsset + " ...");
         try {
-            TarExtractor.extract(getAssets(), DXVK_ASSET, dxvkDir, this::log);
+            TarExtractor.extract(getAssets(), dxvkAsset, dxvkDir, this::log);
         } catch (Throwable t) {
             String stackTrace = android.util.Log.getStackTraceString(t);
             log("DXVK extraction failed:\n" + stackTrace);
-            throw new IOException("Failed to extract " + DXVK_ASSET + ": " + t.getMessage(), t);
+            throw new IOException("Failed to extract " + dxvkAsset + ": " + t.getMessage(), t);
         }
 
-        // Find the DXVK DLLs (they live in the archive's x64/x32 dirs).
-        File x64 = findFile(dxvkDir, "d3d11.dll", true);
-        File x32 = findFile(dxvkDir, "d3d11.dll", false);
-        if (x64 == null) {
-            log("WARNING: DXVK DLLs not found under " + dxvkDir.getAbsolutePath());
-            return;
-        }
-
-        File x64Dir = x64.getParentFile();
-        File x32Dir = x32 != null ? x32.getParentFile() : x64Dir;
-
-        copyDll(x64Dir, "d3d9.dll", system32);
-        copyDll(x64Dir, "d3d10core.dll", system32);
-        copyDll(x64Dir, "d3d11.dll", system32);
-        copyDll(x64Dir, "dxgi.dll", system32);
-
-        if (syswow64.exists() || x32Dir != null) {
-            copyDll(x32Dir, "d3d9.dll", syswow64);
-            copyDll(x32Dir, "d3d10core.dll", syswow64);
-            copyDll(x32Dir, "d3d11.dll", syswow64);
-            copyDll(x32Dir, "dxgi.dll", syswow64);
-        }
+        copyDxvkDlls(dxvkDir, system32, syswow64);
 
         try {
             if (!marker.createNewFile()) {
@@ -1234,11 +1441,813 @@ public class MainActivity extends Activity {
         log("DXVK installed into prefix.");
     }
 
+    /** Copies DXVK DLLs from the extracted archive into the prefix (both layouts). */
+    private void copyDxvkDlls(File dxvkDir, File system32, File syswow64) {
+        String[] dlls = {"d3d9.dll", "d3d11.dll", "dxgi.dll", "d3d10core.dll"};
+
+        // DXVK 1.10.3 layout: flat system32/ + syswow64/ directories.
+        File s32 = new File(dxvkDir, "system32");
+        File s64 = new File(dxvkDir, "syswow64");
+        if (s32.isDirectory()) {
+            for (String dll : dlls) {
+                copyDll(s32, dll, system32);
+            }
+            if (s64.isDirectory()) {
+                for (String dll : dlls) {
+                    copyDll(s64, dll, syswow64);
+                }
+            }
+            return;
+        }
+
+        // Older DXVK layout: x64/ (+ x32/) sub-directories.
+        File x64 = findFile(dxvkDir, "d3d11.dll", true);
+        if (x64 == null) {
+            log("WARNING: DXVK DLLs not found under " + dxvkDir.getAbsolutePath());
+            return;
+        }
+        File x64Dir = x64.getParentFile();
+        File x32Dir = findOtherDllDir(dxvkDir, "d3d11.dll", x64Dir);
+
+        for (String dll : dlls) {
+            copyDll(x64Dir, dll, system32);
+        }
+        if (x32Dir != null) {
+            for (String dll : dlls) {
+                copyDll(x32Dir, dll, syswow64);
+            }
+        }
+    }
+
+    /** Finds a second directory containing |dllName| (e.g. the 32-bit DXVK dir). */
+    private File findOtherDllDir(File root, String dllName, File excludeDir) {
+        List<File> matches = new ArrayList<>();
+        collectFilesByName(root, dllName, matches);
+        for (File f : matches) {
+            File parent = f.getParentFile();
+            if (parent != null && !parent.equals(excludeDir)) {
+                return parent;
+            }
+        }
+        return null;
+    }
+
+    private void collectFilesByName(File dir, String name, List<File> out) {
+        if (dir == null || !dir.exists()) return;
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (f.isDirectory()) {
+                collectFilesByName(f, name, out);
+            } else if (f.getName().equalsIgnoreCase(name)) {
+                out.add(f);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Era.exe PE architecture, Wine WoW64, GPU detection
+    // ---------------------------------------------------------------------
+
+    /**
+     * Reads the PE header of |exe|: MZ magic, e_lfanew at 0x3C, the "PE\0\0"
+     * signature and the COFF machine field (0x014c = 32-bit PE32 x86,
+     * 0x8664 = 64-bit PE32+ x86-64). Never throws.
+     */
+    private PeInfo readPeInfo(File exe) {
+        PeInfo info = new PeInfo();
+        if (exe == null || !exe.exists() || exe.length() < 0x40) return info;
+        try (RandomAccessFile raf = new RandomAccessFile(exe, "r")) {
+            byte[] dos = new byte[0x40];
+            raf.readFully(dos);
+            if (dos[0] != 'M' || dos[1] != 'Z') return info;
+            ByteBuffer bb = ByteBuffer.wrap(dos).order(ByteOrder.LITTLE_ENDIAN);
+            long peOff = bb.getInt(0x3C) & 0xFFFFFFFFL;
+            if (peOff < 0 || peOff + 24 > exe.length()) return info;
+            raf.seek(peOff);
+            byte[] hdr = new byte[24];
+            raf.readFully(hdr);
+            ByteBuffer hb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN);
+            if (hb.getInt(0) != 0x00004550) return info; // "PE\0\0"
+            info.machine = hb.getShort(4) & 0xFFFF;
+            info.valid = true;
+            info.is64 = info.machine == 0x8664;
+            if (info.machine == 0x014c) {
+                info.description = "32-bit PE32 (machine 0x014c, x86)";
+            } else if (info.machine == 0x8664) {
+                info.description = "64-bit PE32+ (machine 0x8664, x86-64)";
+            } else {
+                info.description = "machine 0x" + Integer.toHexString(info.machine);
+            }
+        } catch (Exception e) {
+            info.description = "<unreadable: " + e.getMessage() + ">";
+        }
+        return info;
+    }
+
+    /**
+     * Whether the bundled Wine supports WoW64 (running 32-bit Windows binaries
+     * inside a win64 prefix via Box64+Wine, with no separate box86 binary).
+     * Detected from the wow64 library dir and/or the combined
+     * i386-windows + x86_64 trees with a 64-bit wine binary.
+     */
+    private boolean wineSupportsWow64(File rootfsDir) {
+        if (rootfsDir == null) return false;
+        boolean wow64Dir = new File(rootfsDir, "opt/wine/lib/wine/wow64").exists();
+        boolean has32 = new File(rootfsDir, "opt/wine/lib/wine/i386-windows").exists();
+        boolean has64Unix = new File(rootfsDir, "opt/wine/lib/wine/x86_64-unix").exists();
+        boolean has64Win = new File(rootfsDir, "opt/wine/lib/wine/x86_64-windows").exists();
+        boolean has64Wine = new File(rootfsDir, "opt/wine/lib/wine/x86_64-unix/wine").exists()
+                || findWineBinary(rootfsDir, "wine64", MAX_SEARCH_DEPTH) != null;
+        boolean supported = wow64Dir || (has32 && has64Win && has64Unix && has64Wine);
+        log("Wine WoW64 check: wow64Dir=" + wow64Dir + " i386-windows=" + has32
+                + " x86_64-windows=" + has64Win + " x86_64-unix=" + has64Unix
+                + " 64-bit wine=" + has64Wine + " -> "
+                + (supported ? "supported (32-bit exes run via Box64+Wine, no box86 needed)"
+                             : "NOT supported"));
+        return supported;
+    }
+
+    /**
+     * Resolves WINEARCH for the prefix from the exe architecture and Wine WoW64
+     * support: a 32-bit exe only needs a win32 prefix when Wine lacks WoW64;
+     * otherwise win64 (WoW64 runs the 32-bit exe through Box64+Wine).
+     */
+    private String resolveWineArch(File rootfsDir, PeInfo pe) {
+        boolean wow64 = wineSupportsWow64(rootfsDir);
+        String arch;
+        if (pe != null && pe.valid && !pe.is64 && !wow64) {
+            arch = "win32";
+        } else if (pe != null && pe.valid) {
+            arch = "win64";
+        } else {
+            arch = detectWineArch(rootfsDir);
+        }
+        log(GAME_EXE_NAME + " PE architecture: " + (pe != null ? pe.description : "<unknown>")
+                + ", Wine WoW64=" + wow64 + " -> WINEARCH=" + arch);
+        return arch;
+    }
+
+    private static String nz(String s) {
+        return s == null || s.isEmpty() ? "unknown" : s;
+    }
+
+    /**
+     * Detects the device GPU (cached): GL_RENDERER / GL_VENDOR / GL_VERSION via a
+     * throwaway EGL pbuffer context (best-effort), GLES version from
+     * DeviceConfigurationInfo, plus Build.HARDWARE / SOC_MODEL / SOC_MANUFACTURER.
+     * Logs everything to the screen log and logsEra.txt.
+     */
+    private synchronized GpuInfo detectGpu() {
+        GpuInfo cached = gpuInfo;
+        if (cached != null) return cached;
+        GpuInfo info = new GpuInfo();
+        try {
+            info.hardware = nz(Build.HARDWARE);
+            info.manufacturer = nz(Build.MANUFACTURER);
+            info.model = nz(Build.MODEL);
+            if (Build.VERSION.SDK_INT >= 31) {
+                info.socModel = nz(Build.SOC_MODEL);
+                info.socManufacturer = nz(Build.SOC_MANUFACTURER);
+            }
+        } catch (Throwable ignored) {
+            // best-effort Build fields
+        }
+        try {
+            ActivityManager am = (ActivityManager)
+                    getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) {
+                ConfigurationInfo ci = am.getDeviceConfigurationInfo();
+                if (ci != null) info.glEsVersion = nz(ci.glEsVersion);
+            }
+        } catch (Throwable ignored) {
+            // best-effort GLES version
+        }
+        String[] gl = queryGlRendererVendor();
+        if (gl != null) {
+            info.renderer = gl[0];
+            info.vendor = gl[1];
+            info.glVersion = gl[2];
+        }
+        info.classification = classifyGpu(info);
+        log("GPU detected: renderer=" + info.renderer + " vendor=" + info.vendor
+                + " GLES=" + info.glEsVersion + " GL_VERSION=" + info.glVersion
+                + " HARDWARE=" + info.hardware + " SOC=" + info.socManufacturer
+                + " " + info.socModel + " device=" + info.manufacturer + " " + info.model
+                + " classification=" + info.classification);
+        gpuInfo = info;
+        return info;
+    }
+
+    /** Classifies the GPU as Adreno / Mali-Immortalis / Xclipse / other. */
+    private String classifyGpu(GpuInfo info) {
+        String hay = (info.renderer + " " + info.vendor + " " + info.hardware + " "
+                + info.socModel + " " + info.socManufacturer).toLowerCase();
+        if (hay.contains("adreno") || hay.contains("qualcomm")) return "Adreno";
+        if (hay.contains("mali") || hay.contains("immortalis")) return "Mali/Immortalis";
+        if (hay.contains("xclipse")) return "Xclipse";
+        return "other";
+    }
+
+    /**
+     * Best-effort GL_RENDERER / GL_VENDOR / GL_VERSION query using a disposable
+     * EGL14 pbuffer context. Returns null on any failure.
+     */
+    private String[] queryGlRendererVendor() {
+        EGLDisplay display = EGL14.EGL_NO_DISPLAY;
+        EGLContext context = EGL14.EGL_NO_CONTEXT;
+        EGLSurface surface = EGL14.EGL_NO_SURFACE;
+        try {
+            display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
+            if (display == EGL14.EGL_NO_DISPLAY) return null;
+            int[] version = new int[2];
+            if (!EGL14.eglInitialize(display, version, 0, version, 1)) return null;
+            int[] configAttribs = {
+                    EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8,
+                    EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
+                    EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
+                    EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                    EGL14.EGL_NONE};
+            EGLConfig[] configs = new EGLConfig[1];
+            int[] numConfigs = new int[1];
+            if (!EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, 1,
+                    numConfigs, 0) || numConfigs[0] < 1) {
+                return null;
+            }
+            int[] ctxAttribs = {EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE};
+            context = EGL14.eglCreateContext(display, configs[0],
+                    EGL14.EGL_NO_CONTEXT, ctxAttribs, 0);
+            if (context == EGL14.EGL_NO_CONTEXT) return null;
+            int[] surfAttribs = {EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE};
+            surface = EGL14.eglCreatePbufferSurface(display, configs[0], surfAttribs, 0);
+            if (surface == EGL14.EGL_NO_SURFACE) return null;
+            if (!EGL14.eglMakeCurrent(display, surface, surface, context)) return null;
+            String r = GLES20.glGetString(GLES20.GL_RENDERER);
+            String v = GLES20.glGetString(GLES20.GL_VENDOR);
+            String ver = GLES20.glGetString(GLES20.GL_VERSION);
+            return new String[]{
+                    r == null ? "<null>" : r,
+                    v == null ? "<null>" : v,
+                    ver == null ? "<null>" : ver};
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            try {
+                if (display != EGL14.EGL_NO_DISPLAY) {
+                    if (surface != EGL14.EGL_NO_SURFACE) {
+                        EGL14.eglDestroySurface(display, surface);
+                    }
+                    if (context != EGL14.EGL_NO_CONTEXT) {
+                        EGL14.eglDestroyContext(display, context);
+                    }
+                    EGL14.eglTerminate(display);
+                }
+            } catch (Throwable ignored) {
+                // best-effort cleanup
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Graphics drivers (PanVK / Vortek / Turnip / GL / WineD3D)
+    // ---------------------------------------------------------------------
+
+    /** Vulkan drivers are selected via a VK_ICD_FILENAMES ICD json (+ DXVK). */
+    private static boolean isVulkanDriver(String id) {
+        return DRIVER_PANVK.equals(id) || DRIVER_VORTEK.equals(id) || DRIVER_TURNIP.equals(id);
+    }
+
+    /**
+     * Finds the bundled asset for a graphics driver id, e.g. "vortek" ->
+     * "graphics_driver/vortek-2.1.tar". Matches any asset whose name starts with
+     * the driver id (case-insensitive), preferring ".tar" (what CI produces from
+     * the committed ".tzst"). Returns null when the driver is not bundled.
+     */
+    private String findDriverAsset(String driverId) {
+        if (driverId == null) return null;
+        String[] entries;
+        try {
+            entries = getAssets().list("graphics_driver");
+        } catch (IOException e) {
+            return null;
+        }
+        if (entries == null) return null;
+        String tarMatch = null;
+        String anyMatch = null;
+        for (String entry : entries) {
+            if (entry == null) continue;
+            String lower = entry.toLowerCase();
+            if (lower.startsWith(driverId.toLowerCase())) {
+                if (anyMatch == null) anyMatch = entry;
+                if (lower.endsWith(".tar")) {
+                    tarMatch = entry;
+                    break;
+                }
+            }
+        }
+        String chosen = tarMatch != null ? tarMatch : anyMatch;
+        return chosen == null ? null : "graphics_driver/" + chosen;
+    }
+
+    private boolean isDriverInstalled(String driverId) {
+        return DRIVER_WINED3D.equals(driverId) || findDriverAsset(driverId) != null;
+    }
+
+    /** The user-selected graphics driver id from prefs, or null for "auto". */
+    private String getRequestedGraphicsDriverId() {
+        String v = null;
+        try {
+            SharedPreferences p = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            if (p != null) v = p.getString(PREFS_GRAPHICS_DRIVER, null);
+        } catch (Throwable ignored) {
+            // fall through to auto
+        }
+        return (v == null || v.isEmpty()) ? null : v;
+    }
+
+    /**
+     * Resolves which graphics driver to use (GPU-aware, see detectGpu):
+     *  - Explicit user choice wins, except Turnip which is refused on non-Adreno
+     *    GPUs (it would fail to find an Adreno device).
+     *  - Auto on Adreno: Turnip (Vulkan) + DXVK 1.10.3.
+     *  - Auto on Mali / Immortalis / Xclipse / other: WineD3D by default.
+     *    PanVK/Vortek ("System Vulkan") remain selectable in the launcher and
+     *    then use DXVK 1.10.3 with d3d9,dxgi=n,b overrides.
+     */
+    private String resolveGraphicsDriverId(String requested) {
+        GpuInfo gpu = gpuInfo;
+        boolean adreno = gpu != null && "Adreno".equals(gpu.classification);
+        String gpuName = gpu != null
+                ? gpu.classification + " (" + gpu.renderer + ")"
+                : "<unknown GPU>";
+
+        if (DRIVER_TURNIP.equals(requested) && !adreno) {
+            log("Turnip requires an Adreno GPU; this device is " + gpuName
+                    + " - not loading Turnip. Auto-selecting a driver instead.");
+            requested = null;
+        }
+
+        if (requested != null && !requested.isEmpty()) {
+            if (DRIVER_WINED3D.equals(requested)) return DRIVER_WINED3D;
+            if (findDriverAsset(requested) != null) return requested;
+            log("Requested graphics driver '" + requested + "' is not bundled in "
+                    + "assets/graphics_driver/; auto-selecting instead.");
+        }
+
+        if (adreno) {
+            if (findDriverAsset(DRIVER_TURNIP) != null) {
+                log("Adreno GPU detected -> Turnip (libvulkan_freedreno.so) + DXVK 1.10.3.");
+                return DRIVER_TURNIP;
+            }
+            log("Adreno GPU detected but the Turnip asset is missing -> WineD3D.");
+            return DRIVER_WINED3D;
+        }
+
+        log("Non-Adreno GPU (" + gpuName + ") -> WineD3D by default. Select PanVK or "
+                + "Vortek in the launcher for the Vulkan path (DXVK 1.10.3).");
+        return DRIVER_WINED3D;
+    }
+
+    /**
+     * Extracts the selected graphics driver into filesDir/drivers/&lt;id&gt;/ and, for
+     * Vulkan drivers, rewrites the ICD json's library_path (the bundled jsons
+     * point at the original Winlator app's private dir) to the extracted .so.
+     * Never throws: on any failure it falls back to built-in WineD3D.
+     */
+    private GraphicsDriverSelection prepareGraphicsDriver(File rootfsDir) {
+        GraphicsDriverSelection sel = new GraphicsDriverSelection();
+        String requested = getRequestedGraphicsDriverId();
+        String id = resolveGraphicsDriverId(requested);
+        sel.id = id;
+        log("Graphics driver: requested=" + (requested == null ? "<auto>" : requested)
+                + " resolved=" + id);
+
+        if (DRIVER_WINED3D.equals(id)) {
+            log("Using built-in WineD3D (no external graphics driver).");
+            graphicsDriver = sel;
+            return sel;
+        }
+
+        String asset = findDriverAsset(id);
+        if (asset == null) {
+            log("WARNING: graphics driver '" + id + "' asset not found in "
+                    + "assets/graphics_driver/; falling back to WineD3D.");
+            sel.id = DRIVER_WINED3D;
+            graphicsDriver = sel;
+            return sel;
+        }
+
+        File destDir = new File(getFilesDir(), "drivers/" + id);
+        File marker = new File(destDir, ".installed");
+        try {
+            if (!marker.exists()) {
+                ensureWorkingDir(destDir);
+                log("Extracting graphics driver " + id + " from " + asset + " ...");
+                TarExtractor.extract(getAssets(), asset, destDir, this::log);
+                if (!marker.exists()) {
+                    marker.createNewFile();
+                }
+            }
+            File libDir = new File(destDir, "usr/lib");
+            if (!libDir.exists()) {
+                libDir = findSubdirNamed(destDir, "lib");
+            }
+
+            if (isVulkanDriver(id)) {
+                File icd = findIcdJson(destDir);
+                if (icd == null) {
+                    log("WARNING: no Vulkan ICD json found in driver '" + id + "' ("
+                            + destDir.getAbsolutePath() + "); falling back to WineD3D.");
+                    sel.id = DRIVER_WINED3D;
+                    graphicsDriver = sel;
+                    return sel;
+                }
+                File so = resolveIcdLibrary(icd, destDir);
+                if (so != null) {
+                    rewriteIcdLibraryPath(icd, so);
+                } else {
+                    log("WARNING: ICD library for driver '" + id + "' not found in "
+                            + destDir.getAbsolutePath()
+                            + " (ICD=" + icd.getAbsolutePath() + ").");
+                }
+                sel.vulkan = true;
+                sel.icdJsonPath = icd.getAbsolutePath();
+                sel.libDir = libDir != null && libDir.exists()
+                        ? libDir.getAbsolutePath() : null;
+                log("Vulkan driver '" + id + "' ready. ICD=" + sel.icdJsonPath
+                        + " libDir=" + sel.libDir);
+            } else {
+                // OpenGL driver (VirGL/Zink/Gladio): provide libGL.so.1 next to the
+                // bundled libGL so WineD3D's dlopen finds it via LD_LIBRARY_PATH.
+                File gl = findFile(destDir, "libGL.so.1.7.0", true);
+                if (gl == null) gl = findFile(destDir, "libGL.so.1", true);
+                if (gl != null && gl.getParentFile() != null) {
+                    File link = new File(gl.getParentFile(), "libGL.so.1");
+                    if (!link.exists() && !"libGL.so.1".equals(gl.getName())) {
+                        copyFileBytes(gl, link);
+                    }
+                    sel.libDir = gl.getParentFile().getAbsolutePath();
+                    log("OpenGL driver '" + id + "' ready. libGL=" + gl.getAbsolutePath());
+                } else {
+                    sel.libDir = libDir != null && libDir.exists()
+                            ? libDir.getAbsolutePath() : null;
+                    log("OpenGL driver '" + id + "' prepared (libGL not found; libDir="
+                            + sel.libDir + ").");
+                }
+            }
+        } catch (Throwable t) {
+            log("Failed to prepare graphics driver '" + id + "': " + t.getMessage()
+                    + "; falling back to WineD3D.");
+            sel.id = DRIVER_WINED3D;
+            sel.vulkan = false;
+            sel.icdJsonPath = null;
+            sel.libDir = null;
+        }
+        graphicsDriver = sel;
+        return sel;
+    }
+
+    private File findSubdirNamed(File root, String name) {
+        if (root == null || !root.exists()) return null;
+        File direct = new File(root, name);
+        if (direct.exists()) return direct;
+        File[] files = root.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                if (f.isDirectory()) {
+                    File found = findSubdirNamed(f, name);
+                    if (found != null) return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Finds the Vulkan ICD json inside an extracted driver dir: prefer a *.json
+     * under an "icd.d" directory, else any *.json mentioning "library_path".
+     */
+    private File findIcdJson(File root) {
+        List<File> jsons = new ArrayList<>();
+        collectFilesByExtension(root, ".json", jsons);
+        File inIcdDir = null;
+        File withLibPath = null;
+        for (File f : jsons) {
+            File parent = f.getParentFile();
+            if (parent != null && "icd.d".equals(parent.getName()) && inIcdDir == null) {
+                inIcdDir = f;
+            }
+            if (withLibPath == null) {
+                try {
+                    String text = new String(java.nio.file.Files.readAllBytes(f.toPath()),
+                            StandardCharsets.UTF_8);
+                    if (text.contains("\"library_path\"")) withLibPath = f;
+                } catch (IOException ignored) {
+                    // unreadable json; keep looking
+                }
+            }
+        }
+        if (inIcdDir != null) return inIcdDir;
+        if (withLibPath != null) return withLibPath;
+        return jsons.isEmpty() ? null : jsons.get(0);
+    }
+
+    private void collectFilesByExtension(File dir, String ext, List<File> out) {
+        if (dir == null || !dir.exists()) return;
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (f.isDirectory()) {
+                collectFilesByExtension(f, ext, out);
+            } else if (f.getName().toLowerCase().endsWith(ext)) {
+                out.add(f);
+            }
+        }
+    }
+
+    /** Reads the ICD's declared library_path and locates that .so in the driver dir. */
+    private File resolveIcdLibrary(File icdJson, File destDir) {
+        try {
+            String text = new String(java.nio.file.Files.readAllBytes(icdJson.toPath()),
+                    StandardCharsets.UTF_8);
+            String libPath = extractIcdLibraryPath(text);
+            if (libPath == null || libPath.isEmpty()) return null;
+            File direct = new File(libPath);
+            if (direct.exists()) return direct;
+            String base = direct.getName();
+            if (base.isEmpty()) return null;
+            return findFile(destDir, base, true);
+        } catch (IOException e) {
+            log("Could not read ICD json " + icdJson.getAbsolutePath()
+                    + ": " + e.getMessage());
+            return null;
+        }
+    }
+
+    private static String extractIcdLibraryPath(String jsonText) {
+        if (jsonText == null) return null;
+        int keyIdx = jsonText.indexOf("\"library_path\"");
+        if (keyIdx < 0) return null;
+        int colon = jsonText.indexOf(':', keyIdx);
+        if (colon < 0) return null;
+        int q1 = jsonText.indexOf('"', colon);
+        if (q1 < 0) return null;
+        int q2 = jsonText.indexOf('"', q1 + 1);
+        if (q2 < 0 || q2 <= q1 + 1) return null;
+        return jsonText.substring(q1 + 1, q2);
+    }
+
+    /**
+     * Rewrites the ICD json's library_path to the absolute path of the extracted
+     * driver .so. Required because the bundled jsons hardcode the original
+     * Winlator app's private directory (/data/data/com.winlator/...).
+     */
+    private void rewriteIcdLibraryPath(File icdJson, File so) {
+        try {
+            String text = new String(java.nio.file.Files.readAllBytes(icdJson.toPath()),
+                    StandardCharsets.UTF_8);
+            int keyIdx = text.indexOf("\"library_path\"");
+            if (keyIdx < 0) return;
+            int colon = text.indexOf(':', keyIdx);
+            if (colon < 0) return;
+            int q1 = text.indexOf('"', colon);
+            if (q1 < 0) return;
+            int q2 = text.indexOf('"', q1 + 1);
+            if (q2 < 0) return;
+            String newText = text.substring(0, q1 + 1) + so.getAbsolutePath()
+                    + text.substring(q2);
+            java.nio.file.Files.write(icdJson.toPath(),
+                    newText.getBytes(StandardCharsets.UTF_8));
+            log("ICD library_path rewritten -> " + so.getAbsolutePath());
+        } catch (IOException e) {
+            log("WARNING: could not rewrite ICD library_path in "
+                    + icdJson.getAbsolutePath() + ": " + e.getMessage());
+        }
+    }
+
+    private void copyFileBytes(File src, File dst) {
+        try {
+            java.nio.file.Files.copy(src.toPath(), dst.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException e) {
+            log("WARNING: could not copy " + src.getAbsolutePath() + " -> "
+                    + dst.getAbsolutePath() + ": " + e.getMessage());
+        }
+    }
+
+    private String graphicsDriverLabel(String id) {
+        String name;
+        if (DRIVER_PANVK.equals(id)) name = "PanVK (Vulkan, Mali)";
+        else if (DRIVER_VORTEK.equals(id)) name = "Vortek (Vulkan/GLES, Mali)";
+        else if (DRIVER_TURNIP.equals(id)) name = "Turnip (Vulkan, Adreno)";
+        else if (DRIVER_VIRGL.equals(id)) name = "VirGL (OpenGL)";
+        else if (DRIVER_ZINK.equals(id)) name = "Zink (OpenGL/Vulkan)";
+        else if (DRIVER_GLADIO.equals(id)) name = "Gladio (OpenGL)";
+        else if (DRIVER_WINED3D.equals(id)) name = "WineD3D (built-in)";
+        else name = id;
+        return isDriverInstalled(id) ? name : name + " (not installed)";
+    }
+
+    // ---------------------------------------------------------------------
+    // Steam emulator (Goldberg), Box64 dynarec flags, Wine audio
+    // ---------------------------------------------------------------------
+
+    /** Optimal Box64 dynarec + sync flags applied to every Wine launch env. */
+    private void applyBox64DynarecFlags(Map<String, String> env) {
+        if (env == null) return;
+        env.put("BOX64_DYNAREC", "1");
+        env.put("BOX64_DYNAREC_BIGBLOCK", "2");
+        env.put("BOX64_DYNAREC_STRONGMEM", "1");
+        env.put("BOX64_DYNAREC_SAFEFLAGS", "1");
+        env.put("BOX64_DYNAREC_FASTROUND", "1");
+        env.put("BOX64_DYNAREC_FASTNAN", "1");
+        env.put("BOX64_NOBANNER", "0");
+        env.put("WINEESYNC", "1");
+    }
+
+    /** ALSA config dir inside the rootfs (so winealsa finds alsa.conf), or null. */
+    private String alsaConfigPath(File rootfsDir) {
+        if (rootfsDir == null) return null;
+        File conf = new File(rootfsDir, "usr/share/alsa/alsa.conf");
+        return conf.exists() ? conf.getParentFile().getAbsolutePath() : null;
+    }
+
+    /**
+     * Prepares Steam support for the Steam release of Era.exe:
+     *  - ensures steam_appid.txt exists in the game folder (AppID 2358050,
+     *    GraalOnline Era) and logs its contents;
+     *  - backs up the game's original steam_api DLL(s) to *.orig (once) and
+     *    installs the bundled Goldberg Steam Emulator DLL matching the exe
+     *    architecture, so SteamAPI_Init() succeeds without a Steam client.
+     * Returns true when the emulator DLL is active (drives WINEDLLOVERRIDES).
+     */
+    private boolean prepareSteamEmulator(File gameDir, PeInfo pe) {
+        steamEmuActive = false;
+        if (gameDir == null || !gameDir.exists()) {
+            log("Steam prep skipped: game folder missing: " + absPath(gameDir));
+            return false;
+        }
+
+        // 1) steam_appid.txt
+        File appIdFile = new File(gameDir, "steam_appid.txt");
+        try {
+            if (appIdFile.exists()) {
+                String existing = readTextFile(appIdFile).trim();
+                log("steam_appid.txt found in game folder: " + quote(existing));
+                if (existing.isEmpty()) {
+                    writeTextFile(appIdFile, STEAM_APP_ID + "\n");
+                    log("steam_appid.txt was empty; wrote AppID " + STEAM_APP_ID);
+                }
+            } else {
+                writeTextFile(appIdFile, STEAM_APP_ID + "\n");
+                log("Created steam_appid.txt with AppID " + STEAM_APP_ID
+                        + " (GraalOnline Era) in " + gameDir.getAbsolutePath());
+            }
+        } catch (IOException e) {
+            log("WARNING: could not ensure steam_appid.txt: " + e.getMessage());
+        }
+
+        // 2) steam_api DLLs: the arch-matching one always, the other when shipped.
+        boolean is64 = pe != null && pe.valid && pe.is64;
+        String primaryName = is64 ? "steam_api64.dll" : "steam_api.dll";
+        String otherName = is64 ? "steam_api.dll" : "steam_api64.dll";
+        boolean active = installGoldbergDll(gameDir, primaryName, true);
+        installGoldbergDll(gameDir, otherName, false);
+        if (!active) {
+            // A previous launch may already have installed the emulator.
+            File orig = new File(gameDir, primaryName + ".orig");
+            if (orig.exists()) {
+                active = true;
+                log("Goldberg emulator already installed by a previous launch (.orig present).");
+            }
+        }
+        steamEmuActive = active;
+        log("Steam emulator: " + (active
+                ? "ACTIVE (Goldberg " + primaryName + " installed; steam_api=n,b override set)"
+                : "inactive (bundled " + STEAM_EMU_ASSET_DIR + "/" + primaryName
+                  + " not used; the game must provide a working SteamAPI itself)"));
+        return active;
+    }
+
+    /**
+     * Backs up |dllName| in the game folder to "&lt;dllName&gt;.orig" (once) and copies
+     * the bundled Goldberg DLL over it. Non-primary DLLs are only touched when
+     * the game actually ships them. Returns true when the emulator is in place.
+     */
+    private boolean installGoldbergDll(File gameDir, String dllName, boolean primary) {
+        File target = new File(gameDir, dllName);
+        String asset = STEAM_EMU_ASSET_DIR + "/" + dllName;
+        try {
+            boolean present = target.exists();
+            if (!primary && !present) return false;
+            if (present) {
+                File orig = new File(gameDir, dllName + ".orig");
+                if (!orig.exists()) {
+                    copyFileBytes(target, orig);
+                    log("Backed up original " + dllName + " -> " + orig.getName());
+                }
+            }
+            if (assetExists(asset)) {
+                copyAssetToFile(asset, target);
+                log("Installed Goldberg Steam Emulator " + dllName + " into game folder");
+                return true;
+            }
+            if (primary) {
+                log("WARNING: bundled " + asset + " missing from APK assets; cannot install "
+                        + "the Steam emulator. Game folder " + dllName + " is "
+                        + (present ? "the original (SteamAPI_Init may fail without Steam)"
+                                   : "absent"));
+            }
+            return false;
+        } catch (IOException e) {
+            log("WARNING: installing Goldberg " + dllName + " failed: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private static String quote(String s) {
+        return s == null ? "<null>" : "\"" + s + "\"";
+    }
+
+    private String readTextFile(File f) throws IOException {
+        return new String(java.nio.file.Files.readAllBytes(f.toPath()),
+                StandardCharsets.UTF_8);
+    }
+
+    private void writeTextFile(File f, String text) throws IOException {
+        java.nio.file.Files.write(f.toPath(), text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void copyAssetToFile(String asset, File dest) throws IOException {
+        ensureWorkingDir(dest.getParentFile());
+        try (InputStream in = getAssets().open(asset);
+             FileOutputStream out = new FileOutputStream(dest)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            out.flush();
+        }
+    }
+
+    /**
+     * Best-effort Wine audio setup (winealsa.drv -&gt; Android ALSA server): sets
+     * the audio driver registry value to "alsa" via `wine reg add` on a worker
+     * thread with a hard join timeout, so audio can NEVER block startup. On
+     * timeout or failure we simply continue with Wine's automatic fallback
+     * (winepulse / silent).
+     */
+    private void configureWineAudio(File rootfsDir, File box64, File winePrefix) {
+        final File rootfs = rootfsDir;
+        final File box = box64;
+        final File prefix = winePrefix;
+        Thread worker = new Thread(() -> {
+            try {
+                log("Configuring Wine audio (winealsa.drv, best-effort)...");
+                File wineBin = findWineBinary(rootfs, "wine", MAX_SEARCH_DEPTH);
+                if (wineBin == null) {
+                    wineBin = new File(rootfs, "opt/wine/bin/wine");
+                }
+                Map<String, String> env = new LinkedHashMap<>(System.getenv());
+                applyWineRuntimeEnvironment(env, rootfs, prefix,
+                        resolvedWineArch == null || !"win32".equals(resolvedWineArch));
+                applyBox64DynarecFlags(env);
+                String libPath = joinPaths(collectLibrarySearchPaths(rootfs, new String[0]));
+                env.put("LD_LIBRARY_PATH", libPath);
+                env.put("BOX64_LD_LIBRARY_PATH", libPath);
+                String alsaCfg = alsaConfigPath(rootfs);
+                if (alsaCfg != null) {
+                    env.put("ALSA_CONFIG_PATH", alsaCfg);
+                }
+                String[] envArr = envMapToArray(env);
+                runCommand(box, wineBin, prefix, envArr,
+                        new String[]{"reg", "add", "HKCU\\Software\\Wine\\Drivers",
+                                "/v", "Audio", "/t", "REG_SZ", "/d", "alsa", "/f"});
+                log("Wine audio driver set to alsa (winealsa.drv); Wine automatically "
+                        + "falls back to winepulse if ALSA is unavailable.");
+            } catch (Throwable t) {
+                log("Wine audio configuration skipped (non-fatal): " + t.getMessage());
+            }
+        }, "WineAudioConfig");
+        worker.start();
+        try {
+            worker.join(20000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        if (worker.isAlive()) {
+            log("WARNING: Wine audio configuration timed out after 20s; continuing "
+                    + "without it (audio must never block startup).");
+        }
+    }
+
     private void startXServer(File rootfsDir, File box64) {
-        // The X server is provided by the Winlator native layer (libwinlator.so)
-        // and/or a binary inside the rootfs. Try to locate a standalone X server
-        // binary first; otherwise log that DISPLAY=:0 is set and Wine will use
-        // the native X server.
+        // The X server is provided by the Winlator native layer (libwinlator.so,
+        // rendering into our SurfaceView) and/or a binary inside the rootfs.
+        // Display :0 at 1280x720. Try to locate a standalone X server binary
+        // first; otherwise Wine uses the native X server on DISPLAY=:0.
+        log("X11: DISPLAY=:0 at 1280x720 (attached to the SurfaceView).");
         List<String> candidates = new ArrayList<>();
         candidates.add("usr/bin/Xorg");
         candidates.add("usr/bin/Xlorie");
@@ -1256,10 +2265,18 @@ public class MainActivity extends Activity {
                     cmd.add(absPath(box64));
                     cmd.add(xBin.getAbsolutePath());
                     cmd.add(":0");
+                    String xName = xBin.getName();
+                    if ("Xorg".equals(xName) || "Xvfb".equals(xName)
+                            || "Xephyr".equals(xName)) {
+                        // 1280x720 virtual display (rendered into the SurfaceView).
+                        cmd.add("-screen");
+                        cmd.add("0");
+                        cmd.add("1280x720x24");
+                    }
                     // startDetached retries via the dynamic linker when the plain
                     // exec of libbox64.so fails with error=2 (missing PT_INTERP).
                     startDetached(cmd, rootfsDir, new String[]{"DISPLAY=:0"});
-                    log("X server launched on DISPLAY=:0");
+                    log("X server launched on DISPLAY=:0 at 1280x720");
                     return;
                 } catch (IOException e) {
                     log("Failed to start X server: " + e.getMessage());
@@ -1303,10 +2320,28 @@ public class MainActivity extends Activity {
         log("wineserver: " + (wineserver != null ? wineserver.getAbsolutePath() : "<not found>"));
         log("WINEPREFIX: " + absPath(winePrefix));
 
-        String libPath = joinPaths(collectLibrarySearchPaths(rootfsDir, new String[0]));
+        // Graphics driver prepared earlier by prepareGraphicsDriver() (may be null
+        // if prepareWinePrefix short-circuited; prepare it lazily here).
+        GraphicsDriverSelection gd = graphicsDriver;
+        if (gd == null) {
+            gd = prepareGraphicsDriver(rootfsDir);
+        }
+        log("Graphics driver: " + (gd != null ? gd.id : DRIVER_WINED3D)
+                + (gd != null && gd.vulkan ? " (Vulkan, ICD=" + gd.icdJsonPath + ")" : ""));
 
-        // Determine WINEDLLOVERRIDES (DXVK if available, else WineD3D).
-        String winedllOverrides = determineWineDllOverrides();
+        List<String> libPaths = collectLibrarySearchPaths(rootfsDir, new String[0]);
+        if (gd != null && gd.libDir != null && !libPaths.contains(gd.libDir)) {
+            // Driver libraries (e.g. libvulkan_panfrost.so / libGL.so) come first.
+            libPaths.add(0, gd.libDir);
+        }
+        String libPath = joinPaths(libPaths);
+
+        // WINEDLLOVERRIDES: Goldberg steam_api (native) + DXVK for Vulkan
+        // drivers, or built-in WineD3D (d3d9=b) otherwise.
+        String winedllOverrides = buildDllOverrides(gd, steamEmuActive);
+        log("WINEDLLOVERRIDES=" + winedllOverrides
+                + " (Steam emulator: " + steamEmuActive
+                + (gd != null && gd.vulkan ? ", Vulkan driver: " + gd.id : "") + ")");
 
         List<String> cmd = new ArrayList<>();
         cmd.add(absPath(box64));
@@ -1319,12 +2354,21 @@ public class MainActivity extends Activity {
         applyWineRuntimeEnvironment(env, rootfsDir, winePrefix, is64Bit);
         env.put("LD_LIBRARY_PATH", libPath);
         env.put("BOX64_LD_LIBRARY_PATH", libPath);
+        if (gd != null && gd.vulkan && gd.icdJsonPath != null) {
+            // Point the Vulkan loader at the prepared driver ICD (PanVK/Vortek/Turnip).
+            env.put("VK_ICD_FILENAMES", gd.icdJsonPath);
+            env.put("VK_DRIVER_FILES", gd.icdJsonPath);
+            log("Vulkan ICD (VK_ICD_FILENAMES): " + gd.icdJsonPath);
+        }
         env.put("WINEDLLOVERRIDES", winedllOverrides);
-        env.put("BOX64_NOBANNER", "0");
         env.put("BOX64_LOG", "0");
+        applyBox64DynarecFlags(env);
+        String alsaCfg = alsaConfigPath(rootfsDir);
+        if (alsaCfg != null) {
+            env.put("ALSA_CONFIG_PATH", alsaCfg);
+        }
         env.put("MESA_GL_VERSION_OVERRIDE", "4.5");
         env.put("SDL_AUDIODRIVER", "openslES");
-        env.put("BOX64_DYNAREC", "1");
         String[] envArr = envMapToArray(env);
 
         // launchAndLog prints the full stdout, stderr and exit code, retries via the
@@ -1337,12 +2381,19 @@ public class MainActivity extends Activity {
             applyWineRuntimeEnvironment(env2, rootfsDir, winePrefix, is64Bit);
             env2.put("LD_LIBRARY_PATH", libPath);
             env2.put("BOX64_LD_LIBRARY_PATH", libPath);
-            env2.put("WINEDLLOVERRIDES", ""); // WineD3D fallback
-            env2.put("BOX64_NOBANNER", "0");
+            if (gd != null && gd.vulkan && gd.icdJsonPath != null) {
+                env2.put("VK_ICD_FILENAMES", gd.icdJsonPath);
+                env2.put("VK_DRIVER_FILES", gd.icdJsonPath);
+            }
+            // WineD3D fallback: built-in d3d9 (steam_api stays native if installed).
+            env2.put("WINEDLLOVERRIDES", buildDllOverrides(null, steamEmuActive));
             env2.put("BOX64_LOG", "0");
+            applyBox64DynarecFlags(env2);
+            if (alsaCfg != null) {
+                env2.put("ALSA_CONFIG_PATH", alsaCfg);
+            }
             env2.put("MESA_GL_VERSION_OVERRIDE", "4.5");
             env2.put("SDL_AUDIODRIVER", "openslES");
-            env2.put("BOX64_DYNAREC", "1");
             String[] envArr2 = envMapToArray(env2);
 
             int exitCode2 = launchAndLog(cmd, exeDir, envArr2, "Era.exe (WineD3D fallback)");
@@ -2043,7 +3094,9 @@ public class MainActivity extends Activity {
 
         String arch = System.getenv("WINEARCH");
         if (arch == null || arch.isEmpty()) {
-            arch = is64Bit ? "win64" : detectWineArch(rootfsDir);
+            // Prefer the WoW64-aware arch resolved from Era.exe's PE header.
+            arch = resolvedWineArch != null ? resolvedWineArch
+                    : (is64Bit ? "win64" : detectWineArch(rootfsDir));
         }
         String dbg = System.getenv("WINEDEBUG");
         if (dbg == null || dbg.isEmpty()) {

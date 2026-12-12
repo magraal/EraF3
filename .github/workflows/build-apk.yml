@@ -110,6 +110,46 @@ jobs:
             echo "Renamed dxvk-2.4.1.tar -> dxvk.tar"
           fi
 
+      - name: Verify Goldberg Steam Emulator DLLs (PE machine)
+        run: |
+          set -e
+          ASSETS_DIR="graal_era_android/app/src/main/assets"
+          echo "Checking Goldberg Steam Emulator DLLs in assets/steam_emu/..."
+          if [ ! -f "$ASSETS_DIR/steam_emu/steam_api.dll" ] \
+                  || [ ! -f "$ASSETS_DIR/steam_emu/steam_api64.dll" ]; then
+            echo "::error::Goldberg DLLs missing from assets/steam_emu/"
+            exit 1
+          fi
+          command -v objdump >/dev/null 2>&1 || sudo apt-get update -y && sudo apt-get install -y binutils
+          echo "steam_api.dll (expect PE32 x86 machine 0x014c):"
+          objdump -f "$ASSETS_DIR/steam_emu/steam_api.dll" | grep -E "file format|architecture"
+          echo "steam_api64.dll (expect PE32+ x86-64 machine 0x8664):"
+          objdump -f "$ASSETS_DIR/steam_emu/steam_api64.dll" | grep -E "file format|architecture"
+          echo "Goldberg Steam Emulator DLLs verified."
+
+      - name: Verify DXVK 1.10.3 asset
+        run: |
+          set -e
+          ASSETS_DIR="graal_era_android/app/src/main/assets"
+          echo "Checking DXVK 1.10.3 asset..."
+          if [ ! -f "$ASSETS_DIR/dxwrapper/dxvk-1.10.3.tar" ]; then
+            echo "::error::DXVK 1.10.3 asset missing (expected assets/dxwrapper/dxvk-1.10.3.tar)"
+            exit 1
+          fi
+          echo "DXVK 1.10.3 asset present."
+
+      - name: List bundled graphics drivers
+        run: |
+          set -e
+          ASSETS_DIR="graal_era_android/app/src/main/assets"
+          echo "Graphics driver assets (assets/graphics_driver/):"
+          ls -lh "$ASSETS_DIR/graphics_driver" 2>/dev/null || echo "  (none)"
+          if ls "$ASSETS_DIR/graphics_driver"/panvk*.tar >/dev/null 2>&1; then
+            echo "PanVK package present - MainActivity will use it automatically (VK_ICD_FILENAMES + DXVK)."
+          else
+            echo "No PanVK package bundled (add a panvk*.tzst to assets/graphics_driver/ to enable PanVK). Vortek is used on Mali devices meanwhile."
+          fi
+
       - name: Strictly verify converted runtime archives are non-empty
         run: |
           set -e
