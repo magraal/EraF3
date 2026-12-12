@@ -1618,7 +1618,10 @@ public class MainActivity extends Activity {
                     getSystemService(Context.ACTIVITY_SERVICE);
             if (am != null) {
                 ConfigurationInfo ci = am.getDeviceConfigurationInfo();
-                if (ci != null) info.glEsVersion = nz(ci.glEsVersion);
+                if (ci != null && ci.reqGlEsVersion > 0) {
+                    int v = ci.reqGlEsVersion;
+                    info.glEsVersion = ((v >> 16) & 0xFFFF) + "." + (v & 0xFFFF);
+                }
             }
         } catch (Throwable ignored) {
             // best-effort GLES version
