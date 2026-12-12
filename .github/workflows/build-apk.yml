@@ -57,12 +57,24 @@ jobs:
             exit 1
           fi
           echo "rootfs.tzst present."
-          # DXVK must be present.
-          if [ ! -f "graal_era_android/app/src/main/assets/dxwrapper/dxvk-2.4.1.tzst" ]; then
-            echo "::error::DXVK archive missing from assets/dxwrapper/"
+          # DXVK 1.10.3 (preferred) and 2.4.1 (fallback) must be present.
+          if [ ! -f "graal_era_android/app/src/main/assets/dxwrapper/dxvk-1.10.3.tzst" ]; then
+            echo "::error::DXVK 1.10.3 archive missing from assets/dxwrapper/"
             exit 1
           fi
-          echo "DXVK present."
+          echo "DXVK 1.10.3 present."
+          if [ ! -f "graal_era_android/app/src/main/assets/dxwrapper/dxvk-2.4.1.tzst" ]; then
+            echo "::error::DXVK 2.4.1 archive missing from assets/dxwrapper/"
+            exit 1
+          fi
+          echo "DXVK 2.4.1 present."
+          # Goldberg Steam Emulator DLLs must be present.
+          if [ ! -f "graal_era_android/app/src/main/assets/steam_emu/steam_api.dll" ] \
+                  || [ ! -f "graal_era_android/app/src/main/assets/steam_emu/steam_api64.dll" ]; then
+            echo "::error::Goldberg Steam Emulator DLLs missing from assets/steam_emu/"
+            exit 1
+          fi
+          echo "Goldberg Steam Emulator DLLs present."
 
       - name: Inspect libbox64.so ELF interpreter (PT_INTERP)
         run: |
@@ -158,6 +170,8 @@ jobs:
           ls -lh "$ASSETS_DIR"
           test -s "$ASSETS_DIR/rootfs.tar" || { echo "::error::rootfs.tar missing or empty"; exit 1; }
           echo "rootfs.tar verified non-empty."
+          test -s "$ASSETS_DIR/dxwrapper/dxvk-1.10.3.tar" || { echo "::error::dxvk-1.10.3.tar missing or empty"; exit 1; }
+          echo "dxvk-1.10.3.tar verified non-empty."
           test -s "$ASSETS_DIR/dxwrapper/dxvk.tar" || { echo "::error::dxvk.tar missing or empty"; exit 1; }
           echo "dxvk.tar verified non-empty."
 
