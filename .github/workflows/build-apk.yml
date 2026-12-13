@@ -76,26 +76,42 @@ jobs:
           fi
           echo "Goldberg Steam Emulator DLLs present."
 
-      - name: Inspect libbox64.so ELF interpreter (PT_INTERP)
+      # libbox64.so is committed with a glibc interpreter path
+      # (/data/data/com.winlator/files/rootfs/lib/ld-linux-aarch64.so.1) that
+      # does not exist on EraF3 devices, so exec'ing it from nativeLibraryDir
+      # failed with error=2. Point PT_INTERP at Android's own linker instead.
+      - name: Patch libbox64.so PT_INTERP to Android's linker
         run: |
           set -e
           LIB="graal_era_android/app/src/main/jniLibs/arm64-v8a/libbox64.so"
           command -v readelf >/dev/null 2>&1 || { sudo apt-get update -y && sudo apt-get install -y binutils; }
+          python3 .github/scripts/patch_box64_interp.py "$LIB"
           echo "=== readelf -l ${LIB} (program headers) ==="
           readelf -l "$LIB" | grep -A1 'INTERP' || true
           echo "=== readelf -d ${LIB} (NEEDED / RUNPATH) ==="
           readelf -d "$LIB" | grep -E 'NEEDED|RUNPATH|RPATH' || true
-          INTERP="$(readelf -l "$LIB" | sed -n 's/.*Requesting program interpreter: //p' | sed 's/\].*//')"
-          if [ -n "$INTERP" ]; then
-            echo "PT_INTERP=${INTERP}"
-            if [ ! -e "$INTERP" ]; then
-              echo "::warning::libbox64.so PT_INTERP (${INTERP}) does not exist on the device; MainActivity launches it via the dynamic-linker fallback (rootfs usr/lib/ld-linux-aarch64.so.1 with --library-path). See the logsEra.txt launch-failure diagnostics."
-            else
-              echo "PT_INTERP exists on this host."
-            fi
-          else
-            echo "No PT_INTERP segment found in libbox64.so (statically linked or no interpreter)."
+          # The old /data/data/com.winlator filesystem path must be gone.
+          if readelf -l "$LIB" | grep -q '/data/data/com.winlator'; then
+            echo "::error::libbox64.so still requests /data/data/com.winlator/... as its interpreter"
+            exit 1
           fi
+          INTERP="$(readelf -l "$LIB" | sed -n 's/.*Requesting program interpreter: //p' | sed 's/\].*//')"
+          echo "PT_INTERP=${INTERP}"
+          if [ "$INTERP" != "/system/bin/linker64" ]; then
+            echo "::warning::libbox64.so PT_INTERP is '${INTERP}', not /system/bin/linker64"
+          fi
+          if readelf -d "$LIB" | grep -q 'libc\.so\.6'; then
+            echo "::warning::libbox64.so NEEDs glibc libc.so.6; Android's linker cannot resolve glibc libraries. MainActivity passes the rootfs glibc directories through LD_LIBRARY_PATH/BOX64_LD_LIBRARY_PATH so Box64's loader can use them."
+          fi
+
+      # PanVK (Mali Vulkan driver) is fetched from its upstream release and
+      # bundled as assets/graphics_driver/panvk-<version>.tar, so the launcher
+      # can select it next to WineD3D, Vortek, Turnip and DXVK. This step never
+      # fails the build: without PanVK the APK still uses WineD3D/Vortek.
+      - name: Fetch and bundle PanVK driver (optional)
+        continue-on-error: true
+        run: |
+          python3 .github/scripts/bundle_panvk.py graal_era_android/app/src/main/assets/graphics_driver
 
       # Convert every committed .tzst (zstd tar) archive into plain .tar
       # so the app can extract them directly from assets.
@@ -156,10 +172,12 @@ jobs:
           ASSETS_DIR="graal_era_android/app/src/main/assets"
           echo "Graphics driver assets (assets/graphics_driver/):"
           ls -lh "$ASSETS_DIR/graphics_driver" 2>/dev/null || echo "  (none)"
-          if ls "$ASSETS_DIR/graphics_driver"/panvk*.tar >/dev/null 2>&1; then
-            echo "PanVK package present - MainActivity will use it automatically (VK_ICD_FILENAMES + DXVK)."
+          if ls "$ASSETS_DIR/graphics_driver"/panvk*.tar >/dev/null 2>&1 \
+                  || ls "$ASSETS_DIR/graphics_driver"/panvk*.tzst >/dev/null 2>&1; then
+            echo "PanVK package present - selectable in the launcher (VK_ICD_FILENAMES + DXVK)."
+            ls -lh "$ASSETS_DIR/graphics_driver"/panvk* || true
           else
-            echo "No PanVK package bundled (add a panvk*.tzst to assets/graphics_driver/ to enable PanVK). Vortek is used on Mali devices meanwhile."
+            echo "::warning::No PanVK package bundled (upstream: https://github.com/FristOneRR/FristOneRR-Panvk-Driver). Vortek is used on Mali devices meanwhile."
           fi
 
       - name: Strictly verify converted runtime archives are non-empty

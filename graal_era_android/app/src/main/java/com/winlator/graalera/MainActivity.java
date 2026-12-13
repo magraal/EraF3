@@ -95,10 +95,13 @@ import java.util.concurrent.locks.ReentrantLock;
  *      Box64 dynarec flags, WINEESYNC), printing the full stdout, stderr and
  *      exit code of every command and flushing logsEra.txt on any non-zero
  *      exit; WINEDLLOVERRIDES fallback to WineD3D.
- *   8. libbox64.so is glibc-built, so when its PT_INTERP does not exist on the
- *      device (ProcessBuilder.start() -> error=2, No such file or directory),
- *      log ELF/library diagnostics and retry through the rootfs dynamic linker
- *      (usr/lib/ld-linux-aarch64.so.1 --library-path ...) instead.
+ *   8. libbox64.so is patched in CI to use Android's own linker
+ *      (/system/bin/linker64) and runs straight from nativeLibraryDir.
+ *      Android mounts app data noexec, so the rootfs glibc linker
+ *      (files/rootfs/usr/lib/ld-linux-aarch64.so.1) is never executed - that
+ *      fails with error=13 (Permission denied). Failures are logged instead.
+ *   9. Saved logs go to numbered files in Downloads (logsEra1.txt,
+ *      logsEra2.txt, logsEra3.txt, ...). Old logs are never replaced.
  */
 public class MainActivity extends Activity {
 
@@ -110,7 +113,9 @@ public class MainActivity extends Activity {
     private static final String GAME_DIR_NAME = "GraalEra";
     private static final String GAME_EXE_NAME = "Era.exe";
     private static final String LAUNCH_LOG_NAME = "launch.log";
-    private static final String SAVE_LOG_FILENAME = "logsEra.txt";
+    // Saved logs are numbered and never replaced: logsEra1.txt, logsEra2.txt, ...
+    private static final String SAVE_LOG_PREFIX = "logsEra";
+    private static final String SAVE_LOG_EXT = ".txt";
     private static final String RESET_TRIGGER_NAME = "reset_runtime.txt";
 
     // Assets bundled in the APK (plain .tar, produced by CI from committed .tzst).
@@ -153,6 +158,15 @@ public class MainActivity extends Activity {
     private static final String DRIVER_ZINK = "zink";
     private static final String DRIVER_GLADIO = "gladio";
     private static final String DRIVER_WINED3D = "wined3d";
+
+    /**
+     * Upstream PanVK driver package (open-source Mesa Vulkan driver for Mali
+     * GPUs, kbase). CI fetches the newest release from this repository and
+     * bundles it as assets/graphics_driver/panvk-&lt;version&gt;.tar so PanVK can
+     * be selected in the launcher next to WineD3D, Vortek, Turnip and DXVK.
+     */
+    private static final String PANVK_DRIVER_REPO =
+            "https://github.com/FristOneRR/FristOneRR-Panvk-Driver";
 
     /** All selectable graphics drivers, in launcher display order. */
     private static final String[] GRAPHICS_DRIVER_IDS = {
@@ -283,7 +297,8 @@ public class MainActivity extends Activity {
         }
 
         // Install uncaught exception handler to auto-flush crash-safe logs
-        // to /storage/emulated/0/Download/logsEra.txt on any fatal crash.
+        // to a new numbered file in Downloads (logsEra1.txt, logsEra2.txt, ...)
+        // on any fatal crash.
         Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
             String stackTrace = android.util.Log.getStackTraceString(throwable);
             crashLogBuffer.add("=== UNCAUGHT EXCEPTION on thread " + thread.getName() + " ===");
@@ -490,10 +505,12 @@ public class MainActivity extends Activity {
                     log("Graphics driver selected: " + chosen
                             + " (" + driverLabels.get(position) + ")");
                     if (DRIVER_PANVK.equals(chosen) && !isDriverInstalled(chosen)) {
-                        log("NOTE: PanVK is not bundled yet - add assets/graphics_driver/"
-                                + "panvk*.tzst (CI converts it to .tar), then select "
-                                + "PanVK for the Vulkan path (DXVK 1.10.3). On Mali the "
-                                + "default is WineD3D; Vortek also works as Vulkan/GLES.");
+                        log("NOTE: PanVK is not bundled yet - CI fetches it from "
+                                + PANVK_DRIVER_REPO + " as assets/graphics_driver/"
+                                + "panvk-<version>.tar; add a panvk*.tzst to "
+                                + "assets/graphics_driver/ to bundle it yourself, then "
+                                + "select PanVK for the Vulkan path (DXVK 1.10.3). On "
+                                + "Mali the default is WineD3D; Vortek also works.");
                     }
                 }
 
@@ -2276,8 +2293,8 @@ public class MainActivity extends Activity {
                         cmd.add("0");
                         cmd.add("1280x720x24");
                     }
-                    // startDetached retries via the dynamic linker when the plain
-                    // exec of libbox64.so fails with error=2 (missing PT_INTERP).
+                    // startDetached retries from nativeLibraryDir when the plain
+                    // exec of libbox64.so fails (error=2 or error=13).
                     startDetached(cmd, rootfsDir, new String[]{"DISPLAY=:0"});
                     log("X server launched on DISPLAY=:0 at 1280x720");
                     return;
@@ -2374,8 +2391,9 @@ public class MainActivity extends Activity {
         env.put("SDL_AUDIODRIVER", "openslES");
         String[] envArr = envMapToArray(env);
 
-        // launchAndLog prints the full stdout, stderr and exit code, retries via the
-        // dynamic linker on error=2, and flushes logsEra.txt on non-zero exit.
+        // launchAndLog prints the full stdout, stderr and exit code, retries from
+        // nativeLibraryDir on error=2/error=13, and saves a numbered log file
+        // (logsEra1.txt, logsEra2.txt, ...) on a non-zero exit.
         int exitCode = launchAndLog(cmd, exeDir, envArr, "Era.exe (DXVK)");
         if (exitCode != 0) {
             log("Era.exe exited with code " + exitCode
@@ -2476,6 +2494,26 @@ public class MainActivity extends Activity {
                     "libbox64.so exists but is not executable after chmod: "
                             + box64.getAbsolutePath());
         }
+
+        // CI patches libbox64.so's PT_INTERP to /system/bin/linker64 so it runs
+        // from nativeLibraryDir. Report the interpreter that is really there: a
+        // leftover /data/data/com.winlator/... path fails with error=2 (ENOENT).
+        String interp = findElfInterpreter(box64);
+        log("Box64 PT_INTERP: " + (interp == null ? "<none>" : interp)
+                + " exists=" + (interp != null && new File(interp).exists()));
+        if (interp != null && interp.startsWith("/data/")) {
+            log("WARNING: libbox64.so still points at " + interp
+                    + ", which does not exist on this device. Rebuild the APK: CI "
+                    + "rewrites PT_INTERP to /system/bin/linker64.");
+        }
+
+        // JNI probe: let the Android linker map libbox64.so and report the error.
+        try {
+            String probe = nativeProbeBox64(box64.getAbsolutePath());
+            log("Box64 JNI probe: " + probe);
+        } catch (Throwable t) {
+            log("Box64 JNI probe failed: " + t.getMessage());
+        }
         return box64;
     }
 
@@ -2513,9 +2551,10 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Flushes the crash-safe log buffer to logsEra.txt. Called whenever any
-     * command exits non-zero or throws, so failures are captured without the
-     * user having to press "Save Logs".
+     * Saves the crash-safe log buffer to the next numbered log file
+     * (logsEra1.txt, logsEra2.txt, ...). Called whenever any command exits
+     * non-zero or throws, so failures are captured without the user having to
+     * press "Save Logs". Older log files are never replaced.
      */
     private void flushLogsToLogsEra() {
         try {
@@ -2627,42 +2666,6 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Locates a usable dynamic linker to launch glibc-built binaries through.
-     * Checks, in order: the ELF's own PT_INTERP path (if it exists), then the
-     * glibc linker shipped inside the extracted rootfs
-     * (usr/lib/ld-linux-aarch64.so.1 etc.), /lib/ld-linux-aarch64.so.1, and only
-     * as a last resort /system/bin/linker64 (Android's bionic linker, which cannot
-     * load glibc binaries such as libbox64.so).
-     */
-    private File findDynamicLinker(File rootfsDir, String elfInterpreter) {
-        List<File> candidates = new ArrayList<>();
-        if (elfInterpreter != null && !elfInterpreter.isEmpty()) {
-            candidates.add(new File(elfInterpreter));
-        }
-        // The rootfs glibc linker must win over /system/bin/linker64: libbox64.so
-        // is glibc-linked (needs libc.so.6 / GLIBC_* symbols), which the Android
-        // bionic linker cannot satisfy.
-        if (rootfsDir != null) {
-            candidates.add(new File(rootfsDir, "usr/lib/ld-linux-aarch64.so.1"));
-            candidates.add(new File(rootfsDir, "lib/ld-linux-aarch64.so.1"));
-            candidates.add(new File(rootfsDir, "usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"));
-        }
-        candidates.add(new File("/lib/ld-linux-aarch64.so.1"));
-        candidates.add(new File("/system/bin/linker64"));
-        candidates.add(new File("/system/lib64/ld-linux-aarch64.so.1"));
-        for (File c : candidates) {
-            if (c.exists()) {
-                log("Dynamic linker found: " + c.getAbsolutePath());
-                return c;
-            }
-        }
-        log("No usable dynamic linker found (checked PT_INTERP, rootfs "
-                + "usr/lib/ld-linux-aarch64.so.1, /lib/ld-linux-aarch64.so.1, "
-                + "/system/bin/linker64).");
-        return null;
-    }
-
-    /**
      * Collects the library search paths used for logging and for the dynamic
      * linker (--library-path) / LD_LIBRARY_PATH / BOX64_LD_LIBRARY_PATH: paths
      * already present in |env|, applicationInfo.nativeLibraryDir,
@@ -2756,8 +2759,11 @@ public class MainActivity extends Activity {
             }
         }
         log("/system/bin/linker64 exists=" + new File("/system/bin/linker64").exists()
-                + ", /lib/ld-linux-aarch64.so.1 exists="
-                + new File("/lib/ld-linux-aarch64.so.1").exists());
+                + " (Android's linker; CI patches libbox64.so to use it)");
+        log("Note: app data is mounted noexec on Android, so binaries under "
+                + getFilesDir().getAbsolutePath() + " cannot be executed (error=13, "
+                + "Permission denied). libbox64.so must run from "
+                + safeNativeLibraryDir() + ".");
         if (guest != null && guest.exists()) {
             String guestInterp = findElfInterpreter(guest);
             if (guestInterp != null) {
@@ -2797,53 +2803,32 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Retries a failed launch through the dynamic linker:
-     *   &lt;linker&gt; --library-path &lt;libs&gt; &lt;original command...&gt;
-     * This is required when libbox64.so's PT_INTERP points at a path that does
-     * not exist on the device (e.g. /data/data/com.winlator/files/rootfs/lib/
-     * ld-linux-aarch64.so.1), which makes execve fail with error=2 / ENOENT.
-     * Returns null when no usable linker is found.
+     * Retries a failed launch without any glibc interpreter. Android only allows
+     * executing binaries that the package installer placed in
+     * applicationInfo.nativeLibraryDir (for example libbox64.so). Files under
+     * /data/user/0/&lt;pkg&gt;/files/ are mounted noexec, so exec'ing the rootfs
+     * ld-linux-aarch64.so.1 fails with error=13 (Permission denied).
+     * Logs clear diagnostics and retries the command only when its program lives
+     * in nativeLibraryDir. Returns null otherwise.
      */
-    private Process startProcessViaDynamicLinker(List<String> cmd, File cwd, String[] env)
+    private Process startProcessFromNativeLibraryDir(List<String> cmd, File cwd, String[] env)
             throws IOException {
         if (cmd == null || cmd.isEmpty()) return null;
-        File rootfsDir = new File(getFilesDir(), "rootfs");
-        File program = null;
-        try {
-            program = new File(cmd.get(0));
-        } catch (Exception ignored) {
-            // fall through with program == null
-        }
-        String interp = program != null ? findElfInterpreter(program) : null;
-        File linker = findDynamicLinker(rootfsDir, interp);
-        if (linker == null) {
-            log("Cannot retry via dynamic linker: no usable linker found.");
+        File program = new File(cmd.get(0));
+        String nativeLibDir = safeNativeLibraryDir();
+        String path = program.getAbsolutePath();
+        log("Exec retry check: program=" + path + " nativeLibraryDir=" + nativeLibDir);
+        if ("<unavailable>".equals(nativeLibDir) || "null".equals(nativeLibDir)
+                || !path.startsWith(nativeLibDir + "/")) {
+            log("Not retrying with another interpreter: " + path + " is outside "
+                    + "nativeLibraryDir. Android mounts app data (filesDir, cacheDir) "
+                    + "noexec, so binaries there cannot be executed (error=13, "
+                    + "Permission denied). Only files installed in "
+                    + "nativeLibraryDir can be exec'd.");
             return null;
         }
-        List<String> libPaths = collectLibrarySearchPaths(rootfsDir, env);
-        String libPath = joinPaths(libPaths);
-        List<String> newCmd = new ArrayList<>();
-        newCmd.add(linker.getAbsolutePath());
-        newCmd.add("--library-path");
-        newCmd.add(libPath);
-        newCmd.addAll(cmd);
-        log("Retrying via dynamic linker: " + joinCommand(newCmd));
-        // Merge the library search path into the environment as well, so nested
-        // loaders (Box64's own LD_LIBRARY_PATH handling) also find the glibc libs.
-        List<String> merged = new ArrayList<>();
-        boolean hasLd = false;
-        boolean hasBox = false;
-        if (env != null) {
-            for (String kv : env) {
-                if (kv == null) continue;
-                if (kv.startsWith("LD_LIBRARY_PATH=")) hasLd = true;
-                if (kv.startsWith("BOX64_LD_LIBRARY_PATH=")) hasBox = true;
-                merged.add(kv);
-            }
-        }
-        if (!hasLd) merged.add("LD_LIBRARY_PATH=" + libPath);
-        if (!hasBox) merged.add("BOX64_LD_LIBRARY_PATH=" + libPath);
-        return startProcess(newCmd, cwd, merged.toArray(new String[0]));
+        log("Retrying exec from nativeLibraryDir: " + path);
+        return startProcess(cmd, cwd, env);
     }
 
     /**
@@ -2861,18 +2846,18 @@ public class MainActivity extends Activity {
             File program = cmd.isEmpty() ? null : new File(cmd.get(0));
             File guest = cmd.size() > 1 ? new File(cmd.get(1)) : null;
             logLaunchFailureDiagnostics(program, guest, cwd, env, e);
-            Process viaLinker = null;
+            Process viaNativeLib = null;
             try {
-                viaLinker = startProcessViaDynamicLinker(cmd, cwd, env);
+                viaNativeLib = startProcessFromNativeLibraryDir(cmd, cwd, env);
             } catch (IOException e2) {
-                log("Dynamic linker retry also failed: " + e2.getMessage());
+                log("nativeLibraryDir retry also failed: " + e2.getMessage());
             }
-            if (viaLinker == null) {
+            if (viaNativeLib == null) {
                 flushLogsToLogsEra();
                 throw e;
             }
-            log("Dynamic linker retry started for [" + joinCommand(cmd) + "].");
-            return viaLinker;
+            log("nativeLibraryDir retry started for [" + joinCommand(cmd) + "].");
+            return viaNativeLib;
         }
     }
 
@@ -2925,9 +2910,9 @@ public class MainActivity extends Activity {
 
     /**
      * Starts |cmd| in |cwd| with |env|, and on success prints the full stdout,
-     * stderr and exit code. If start() throws (e.g. error=2), logs ELF/library
-     * diagnostics and retries through the dynamic linker. Flushes the log to
-     * logsEra.txt whenever the command exits non-zero or throws.
+     * stderr and exit code. If start() throws (e.g. error=2 or error=13), logs
+     * ELF/library diagnostics and retries from nativeLibraryDir. Saves a new
+     * numbered log file whenever the command exits non-zero or throws.
      * Returns the exit code.
      */
     private int launchAndLog(List<String> cmd, File cwd, String[] env, String label)
@@ -2940,23 +2925,24 @@ public class MainActivity extends Activity {
             log("ProcessBuilder.start() failed for " + label + " [" + joinCommand(cmd)
                     + "]: " + e.getMessage());
             log("  error=2 (No such file or directory) usually means the ELF PT_INTERP "
-                    + "interpreter is missing; collecting diagnostics and retrying via "
-                    + "the dynamic linker...");
+                    + "interpreter is missing; error=13 (Permission denied) means the "
+                    + "binary is in a noexec directory (app files dir). Collecting "
+                    + "diagnostics and retrying from nativeLibraryDir...");
             File program = cmd.isEmpty() ? null : new File(cmd.get(0));
             File guest = cmd.size() > 1 ? new File(cmd.get(1)) : null;
             logLaunchFailureDiagnostics(program, guest, cwd, env, e);
-            Process viaLinker = null;
+            Process viaNativeLib = null;
             try {
-                viaLinker = startProcessViaDynamicLinker(cmd, cwd, env);
+                viaNativeLib = startProcessFromNativeLibraryDir(cmd, cwd, env);
             } catch (IOException e2) {
-                log("Dynamic linker retry also failed: " + e2.getMessage());
+                log("nativeLibraryDir retry also failed: " + e2.getMessage());
             }
-            if (viaLinker == null) {
+            if (viaNativeLib == null) {
                 flushLogsToLogsEra();
                 throw e;
             }
-            p = viaLinker;
-            log("Dynamic linker retry started successfully for " + label + ".");
+            p = viaNativeLib;
+            log("nativeLibraryDir retry started successfully for " + label + ".");
         }
         int code;
         try {
@@ -3186,9 +3172,77 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Highest log number written this session, so two saves never collide. */
+    private int logSaveSequence = 0;
+
+    /** One numbered log file name: 1 -&gt; logsEra1.txt, 2 -&gt; logsEra2.txt, ... */
+    private static String numberedLogFileName(int number) {
+        return SAVE_LOG_PREFIX + number + SAVE_LOG_EXT;
+    }
+
     /**
-     * Save the complete crash-safe log buffer to /storage/emulated/0/Download/logsEra.txt.
-     * @param showToast if true, show a Toast and on-screen confirmation with path + byte size.
+     * Creates the next free numbered log file in |dir|. createNewFile() fails
+     * when the name exists, so an older log file is never replaced.
+     * Returns null when no free name could be created.
+     */
+    private File createNumberedLogFile(File dir) {
+        if (dir == null) return null;
+        dir.mkdirs();
+        int start = Math.max(1, logSaveSequence + 1);
+        for (int n = start; n < 100000; n++) {
+            File candidate = new File(dir, numberedLogFileName(n));
+            if (candidate.exists()) continue;
+            try {
+                if (candidate.createNewFile()) {
+                    logSaveSequence = n;
+                    return candidate;
+                }
+            } catch (IOException e) {
+                log("Could not create " + candidate.getAbsolutePath() + ": "
+                        + e.getMessage());
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Next free numbered log name in MediaStore Downloads. Names already in the
+     * Downloads collection are skipped, so a save never replaces an older log.
+     */
+    private String nextFreeMediaStoreLogName() {
+        List<String> taken = new ArrayList<>();
+        try (Cursor c = getContentResolver().query(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                new String[]{MediaStore.Downloads.DISPLAY_NAME},
+                MediaStore.Downloads.RELATIVE_PATH + "=?",
+                new String[]{Environment.DIRECTORY_DOWNLOADS + "/"}, null)) {
+            if (c != null) {
+                while (c.moveToNext()) {
+                    String name = c.getString(0);
+                    if (name != null) taken.add(name);
+                }
+            }
+        } catch (Exception e) {
+            log("MediaStore query for existing logs failed: " + e.getMessage());
+        }
+        int start = Math.max(1, logSaveSequence + 1);
+        for (int n = start; n < 100000; n++) {
+            String name = numberedLogFileName(n);
+            if (!taken.contains(name)) {
+                logSaveSequence = n;
+                return name;
+            }
+        }
+        return numberedLogFileName((int) (System.currentTimeMillis() / 1000L));
+    }
+
+    /**
+     * Save the complete crash-safe log buffer to a new numbered file in
+     * /storage/emulated/0/Download/ (logsEra1.txt, logsEra2.txt, logsEra3.txt,
+     * logsEra4.txt, ...). Existing log files are never replaced.
+     * @param showToast if true, show a Toast and on-screen confirmation with the
+     *                  exact saved file name/path + byte size.
      * @return true if the file was written successfully.
      */
     private boolean saveLogsToDownload(boolean showToast) {
@@ -3209,16 +3263,16 @@ public class MainActivity extends Activity {
         File saveFile = null;
         Uri saveUri = null;
 
-        // Primary: /storage/emulated/0/Download/logsEra.txt
-        // Only attempt direct File write when MANAGE_EXTERNAL_STORAGE is granted.
+        // Primary: a new numbered file in /storage/emulated/0/Download/
+        // (logsEra1.txt, logsEra2.txt, ...). Only attempt a direct File write
+        // when MANAGE_EXTERNAL_STORAGE is granted.
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R
                 || Environment.isExternalStorageManager()) {
             try {
                 File downloadsDir = Environment.getExternalStoragePublicDirectory(
                         Environment.DIRECTORY_DOWNLOADS);
                 if (downloadsDir != null) {
-                    downloadsDir.mkdirs();
-                    saveFile = new File(downloadsDir, SAVE_LOG_FILENAME);
+                    saveFile = createNumberedLogFile(downloadsDir);
                 }
             } catch (Exception e) {
                 log("Primary Downloads dir unavailable: " + e.getMessage());
@@ -3230,8 +3284,9 @@ public class MainActivity extends Activity {
         // Fallback: MediaStore.Downloads content URI (works without MANAGE_EXTERNAL_STORAGE)
         if (saveFile == null) {
             try {
+                String logName = nextFreeMediaStoreLogName();
                 ContentValues values = new ContentValues();
-                values.put(MediaStore.Downloads.DISPLAY_NAME, SAVE_LOG_FILENAME);
+                values.put(MediaStore.Downloads.DISPLAY_NAME, logName);
                 values.put(MediaStore.Downloads.MIME_TYPE, "text/plain");
                 values.put(MediaStore.Downloads.RELATIVE_PATH,
                         Environment.DIRECTORY_DOWNLOADS);
@@ -3243,8 +3298,9 @@ public class MainActivity extends Activity {
                         os.write(bytes);
                         os.flush();
                         os.close();
-                        String msg = "Logs saved to MediaStore Downloads: " + saveUri
-                                + " (" + bytes.length + " bytes)";
+                        String msg = "Logs saved to Downloads/" + logName
+                                + " (MediaStore: " + saveUri + ", "
+                                + bytes.length + " bytes)";
                         log(msg);
                         if (showToast) {
                             runOnUiThread(() -> {
@@ -3264,13 +3320,12 @@ public class MainActivity extends Activity {
         if (saveFile == null) {
             File appDownloads = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
             if (appDownloads != null) {
-                appDownloads.mkdirs();
-                saveFile = new File(appDownloads, SAVE_LOG_FILENAME);
+                saveFile = createNumberedLogFile(appDownloads);
             }
         }
 
         if (saveFile == null) {
-            String err = "Could not determine Downloads directory for " + SAVE_LOG_FILENAME;
+            String err = "Could not create a free numbered log file (logsEra<N>.txt)";
             log(err);
             if (showToast) {
                 runOnUiThread(() -> {
@@ -3295,7 +3350,9 @@ public class MainActivity extends Activity {
             }
             return true;
         } catch (IOException e) {
-            String err = "Failed to save " + SAVE_LOG_FILENAME + ": " + e.getMessage();
+            String err = "Failed to save "
+                    + (saveFile != null ? saveFile.getName() : "logsEra<N>.txt")
+                    + ": " + e.getMessage();
             log(err);
             if (showToast) {
                 runOnUiThread(() -> {
@@ -3371,6 +3428,13 @@ public class MainActivity extends Activity {
     }
 
     private native void initializeEmulator(Object surface);
+
+    /**
+     * Asks the Android linker to map |path| and returns a short diagnostic
+     * string (file mode, dlopen result / dlerror). Implemented in
+     * src/main/cpp/main_activity_jni.cpp.
+     */
+    private native String nativeProbeBox64(String path);
 
     // ---------------------------------------------------------------------
     // Permission & ActivityResult handling (with launcher support)

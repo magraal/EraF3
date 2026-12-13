@@ -25,6 +25,10 @@
 
 #include <string>
 
+#include <cerrno>
+#include <cstring>
+#include <sys/stat.h>
+
 namespace {
 
 const char* kTag = "GraalEraNative";
@@ -55,6 +59,53 @@ bool HasExportedSymbol(const char* library, const char* symbol) {
 }
 
 }  // namespace
+
+// Probe libbox64.so through the Android linker.
+//
+// libbox64.so is an executable, not a normal library, so dlopen() normally
+// fails - but the error message tells us whether the linker could open the
+// file and whether its interpreter/dependencies resolve. CI rewrites its
+// PT_INTERP to /system/bin/linker64, so a failure here is reported to Java
+// instead of crashing the app.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_winlator_graalera_MainActivity_nativeProbeBox64(JNIEnv* env,
+                                                         jobject thiz,
+                                                         jstring jpath) {
+    if (jpath == nullptr) {
+        return env->NewStringUTF("no path");
+    }
+    const char* path_chars = env->GetStringUTFChars(jpath, nullptr);
+    std::string path = path_chars != nullptr ? path_chars : "";
+    if (path_chars != nullptr) {
+        env->ReleaseStringUTFChars(jpath, path_chars);
+    }
+    if (path.empty()) {
+        return env->NewStringUTF("empty path");
+    }
+
+    std::string info;
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0) {
+        info = "stat failed: " + std::string(std::strerror(errno));
+        LogInfo("nativeProbeBox64 " + path + ": " + info);
+        return env->NewStringUTF(info.c_str());
+    }
+    info = "size=" + std::to_string(static_cast<long long>(st.st_size)) +
+           " mode=" + std::to_string(static_cast<int>(st.st_mode & 07777));
+
+    dlerror();
+    void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (handle != nullptr) {
+        info += ": dlopen OK";
+        dlclose(handle);
+    } else {
+        const char* error = dlerror();
+        info += ": dlopen failed: " +
+                std::string(error != nullptr ? error : "unknown error");
+    }
+    LogInfo("nativeProbeBox64 " + path + ": " + info);
+    return env->NewStringUTF(info.c_str());
+}
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_winlator_graalera_MainActivity_initializeEmulator(JNIEnv* env,
