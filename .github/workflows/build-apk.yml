@@ -76,34 +76,6 @@ jobs:
           fi
           echo "Goldberg Steam Emulator DLLs present."
 
-      # libbox64.so is committed with a glibc interpreter path
-      # (/data/data/com.winlator/files/rootfs/lib/ld-linux-aarch64.so.1) that
-      # does not exist on EraF3 devices, so exec'ing it from nativeLibraryDir
-      # failed with error=2. Point PT_INTERP at Android's own linker instead.
-      - name: Patch libbox64.so PT_INTERP to Android's linker
-        run: |
-          set -e
-          LIB="graal_era_android/app/src/main/jniLibs/arm64-v8a/libbox64.so"
-          command -v readelf >/dev/null 2>&1 || { sudo apt-get update -y && sudo apt-get install -y binutils; }
-          python3 .github/scripts/patch_box64_interp.py "$LIB"
-          echo "=== readelf -l ${LIB} (program headers) ==="
-          readelf -l "$LIB" | grep -A1 'INTERP' || true
-          echo "=== readelf -d ${LIB} (NEEDED / RUNPATH) ==="
-          readelf -d "$LIB" | grep -E 'NEEDED|RUNPATH|RPATH' || true
-          # The old /data/data/com.winlator filesystem path must be gone.
-          if readelf -l "$LIB" | grep -q '/data/data/com.winlator'; then
-            echo "::error::libbox64.so still requests /data/data/com.winlator/... as its interpreter"
-            exit 1
-          fi
-          INTERP="$(readelf -l "$LIB" | sed -n 's/.*Requesting program interpreter: //p' | sed 's/\].*//')"
-          echo "PT_INTERP=${INTERP}"
-          if [ "$INTERP" != "/system/bin/linker64" ]; then
-            echo "::warning::libbox64.so PT_INTERP is '${INTERP}', not /system/bin/linker64"
-          fi
-          if readelf -d "$LIB" | grep -q 'libc\.so\.6'; then
-            echo "::warning::libbox64.so NEEDs glibc libc.so.6; Android's linker cannot resolve glibc libraries. MainActivity passes the rootfs glibc directories through LD_LIBRARY_PATH/BOX64_LD_LIBRARY_PATH so Box64's loader can use them."
-          fi
-
       # PanVK (Mali Vulkan driver) is fetched from its upstream release and
       # bundled as assets/graphics_driver/panvk-<version>.tar, so the launcher
       # can select it next to WineD3D, Vortek, Turnip and DXVK. This step never
@@ -137,6 +109,33 @@ jobs:
             mv "$ASSETS_DIR/dxwrapper/dxvk-2.4.1.tar" "$DXVK_TAR"
             echo "Renamed dxvk-2.4.1.tar -> dxvk.tar"
           fi
+
+      # Android denies exec() of files in the app data directory for apps that
+      # target API 29+ (SELinux app_data_file:file execute_no_trans -> EACCES,
+      # error=13). It allows exec() of nativeLibraryDir files, and it allows
+      # PROT_EXEC mmap of app-data files. So the glibc loader that runs Box64
+      # and the rootfs Wine must itself live in jniLibs. The loader then maps
+      # libbox64.so, libc.so.6, libm.so.6 and libresolv.so.2 from the rootfs:
+      # libbox64.so's PT_INTERP is never consulted and needs no patching.
+      - name: Package glibc loader from rootfs into jniLibs
+        run: |
+          set -e
+          JNI_DIR="graal_era_android/app/src/main/jniLibs/arm64-v8a"
+          python3 .github/scripts/prepare_glibc_loader.py \
+            "graal_era_android/app/src/main/assets/rootfs.tar" "$JNI_DIR"
+          ls -lh "$JNI_DIR"
+          # The loader must be a position-independent ELF with no interpreter.
+          readelf -h "$JNI_DIR/libgraalera-glibc.so" | grep -E 'Type|Machine'
+          if readelf -l "$JNI_DIR/libgraalera-glibc.so" | grep -q INTERP; then
+            echo "::error::libgraalera-glibc.so must not have a PT_INTERP segment"
+            exit 1
+          fi
+          # Box64 is a glibc ELF for x86_64 -> arm64 emulation. Record its
+          # dependencies; the loader resolves them from the rootfs.
+          echo "=== libbox64.so dependencies ==="
+          readelf -d "$JNI_DIR/libbox64.so" | grep NEEDED || true
+          echo "=== libbox64.so entry type ==="
+          readelf -h "$JNI_DIR/libbox64.so" | grep -E 'Type|Machine'
 
       - name: Verify Goldberg Steam Emulator DLLs (PE machine)
         run: |
@@ -236,6 +235,10 @@ jobs:
           echo "APK contents (assets/):"
           unzip -l "$APK" | grep 'assets/' || true
           unzip -l "$APK" | grep -E 'assets/(rootfs|dxvk)\.tar' || { echo "::error::rootfs.tar or dxvk.tar missing from APK"; exit 1; }
+          # The glibc loader and Box64 must be in lib/arm64-v8a/ (the only
+          # directory Android allows this app to exec() from).
+          unzip -l "$APK" | grep -E 'lib/arm64-v8a/(libgraalera-glibc|libbox64)\.so' \
+            || { echo "::error::glibc loader or Box64 missing from lib/arm64-v8a/"; exit 1; }
           echo "APK contains required runtime assets."
 
       - name: Upload APK artifact

@@ -95,11 +95,13 @@ import java.util.concurrent.locks.ReentrantLock;
  *      Box64 dynarec flags, WINEESYNC), printing the full stdout, stderr and
  *      exit code of every command and flushing logsEra.txt on any non-zero
  *      exit; WINEDLLOVERRIDES fallback to WineD3D.
- *   8. libbox64.so is patched in CI to use Android's own linker
- *      (/system/bin/linker64) and runs straight from nativeLibraryDir.
- *      Android mounts app data noexec, so the rootfs glibc linker
- *      (files/rootfs/usr/lib/ld-linux-aarch64.so.1) is never executed - that
- *      fails with error=13 (Permission denied). Failures are logged instead.
+ *   8. The glibc loader is shipped in jniLibs (libgraalera-glibc.so) because
+ *      Android denies exec() of files in app data for apps that target API 29+
+ *      (SELinux app_data_file:file execute_no_trans -> error=13). It starts
+ *      libbox64.so and the rootfs glibc libraries from app data: mmap of app
+ *      data is allowed, exec() of it is not. libbox64.so's PT_INTERP is never
+ *      used, so it is not patched, and Windows is never run on Android's own
+ *      linker (which cannot load glibc ELF files).
  *   9. Saved logs go to numbered files in Downloads (logsEra1.txt,
  *      logsEra2.txt, logsEra3.txt, ...). Old logs are never replaced.
  */
@@ -173,6 +175,9 @@ public class MainActivity extends Activity {
             DRIVER_PANVK, DRIVER_VORTEK, DRIVER_TURNIP,
             DRIVER_VIRGL, DRIVER_ZINK, DRIVER_GLADIO, DRIVER_WINED3D
     };
+
+    /** Prepared glibc runtime (loader + Box64), set by prepareRuntime(). */
+    private volatile GlibcRuntime runtime;
 
     private SurfaceView surfaceView;
     private ScrollView logScroll;
@@ -1044,8 +1049,10 @@ public class MainActivity extends Activity {
             // 1) Runtime extraction (rootfs + DXVK).
             File rootfsDir = prepareRootfs();
 
-            // 2) Prepare Box64 runtime (jniLibs).
-            File box64 = prepareBox64FromJniLibs();
+            // 2) Prepare the glibc runtime (loader + Box64 from jniLibs) and
+            //    prove that Box64 starts before Wine is touched.
+            runtime = prepareRuntime(rootfsDir);
+            File box64 = runtime.box64();
 
             // 2b) WoW64-aware WINEARCH for the prefix (win64 unless a 32-bit exe
             //     meets a Wine without WoW64 support).
@@ -2263,11 +2270,10 @@ public class MainActivity extends Activity {
     }
 
     private void startXServer(File rootfsDir, File box64) {
-        // The X server is provided by the Winlator native layer (libwinlator.so,
-        // rendering into our SurfaceView) and/or a binary inside the rootfs.
-        // Display :0 at 1280x720. Try to locate a standalone X server binary
-        // first; otherwise Wine uses the native X server on DISPLAY=:0.
-        log("X11: DISPLAY=:0 at 1280x720 (attached to the SurfaceView).");
+        // Wine on this image ships only the X11 driver (winex11.so), so it needs
+        // an X server. A native X server inside the rootfs is started through the
+        // glibc loader (it is aarch64, not x86_64, so Box64 must not run it).
+        log("X11: DISPLAY=:0 at 1280x720.");
         List<String> candidates = new ArrayList<>();
         candidates.add("usr/bin/Xorg");
         candidates.add("usr/bin/Xlorie");
@@ -2281,20 +2287,17 @@ public class MainActivity extends Activity {
             if (xBin.exists()) {
                 log("Starting X server: " + xBin.getAbsolutePath());
                 try {
-                    List<String> cmd = new ArrayList<>();
-                    cmd.add(absPath(box64));
-                    cmd.add(xBin.getAbsolutePath());
-                    cmd.add(":0");
+                    List<String> args = new ArrayList<>();
+                    args.add(":0");
                     String xName = xBin.getName();
                     if ("Xorg".equals(xName) || "Xvfb".equals(xName)
                             || "Xephyr".equals(xName)) {
-                        // 1280x720 virtual display (rendered into the SurfaceView).
-                        cmd.add("-screen");
-                        cmd.add("0");
-                        cmd.add("1280x720x24");
+                        // 1280x720 virtual display.
+                        args.add("-screen");
+                        args.add("0");
+                        args.add("1280x720x24");
                     }
-                    // startDetached retries from nativeLibraryDir when the plain
-                    // exec of libbox64.so fails (error=2 or error=13).
+                    List<String> cmd = runtimeOrThrow().nativeCommand(xBin, args);
                     startDetached(cmd, rootfsDir, new String[]{"DISPLAY=:0"});
                     log("X server launched on DISPLAY=:0 at 1280x720");
                     return;
@@ -2304,8 +2307,13 @@ public class MainActivity extends Activity {
             }
         }
 
-        log("No standalone X server binary found in rootfs; using native Winlator "
-                + "X server on DISPLAY=:0.");
+        log("No X server binary found in the rootfs (looked for Xorg, Xlorie, "
+                + "Xvfb, Xephyr).");
+        log("IMPORTANT: this Wine image has only the X11 display driver "
+                + "(winex11.so). Without an X server, Wine cannot open a window "
+                + "and Era.exe will stop at startup with a display error. The "
+                + "X server plus GL bridge that Winlator provides (XServer / "
+                + "GLRenderer) is not part of this rootfs.");
     }
 
     private void launchGame(File box64, File rootfsDir, File winePrefix, File exe)
@@ -2363,10 +2371,8 @@ public class MainActivity extends Activity {
                 + " (Steam emulator: " + steamEmuActive
                 + (gd != null && gd.vulkan ? ", Vulkan driver: " + gd.id : "") + ")");
 
-        List<String> cmd = new ArrayList<>();
-        cmd.add(absPath(box64));
-        cmd.add(wineBin.getAbsolutePath());
-        cmd.add(exe.getAbsolutePath());
+        List<String> cmd = runtimeOrThrow().box64Command(wineBin,
+                exe.getAbsolutePath());
 
         // Clean Wine environment before launching Era.exe:
         // WINEPREFIX, WINEARCH, WINEDEBUG, DISPLAY=:0, HOME, TMPDIR.
@@ -2450,71 +2456,71 @@ public class MainActivity extends Activity {
         }
     }
 
-    private File prepareBox64FromJniLibs() {
+    /**
+     * Prepares the glibc runtime and proves that Box64 starts.
+     *
+     * The loader and Box64 are both in nativeLibraryDir, the only place this
+     * app may exec() from (targetSdk 34). The rootfs glibc libraries are mapped
+     * from app data by the loader, so PT_INTERP and the app-data exec denial
+     * never apply. See GlibcRuntime for the full explanation.
+     */
+    private GlibcRuntime prepareRuntime(File rootfsDir) throws Exception {
         String nativeLibDir = getApplicationInfo().nativeLibraryDir;
-        File box64 = new File(nativeLibDir, "libbox64.so");
+        GlibcRuntime rt = new GlibcRuntime(new File(nativeLibDir), rootfsDir);
 
-        log("Box64 native library dir: " + nativeLibDir);
-        log("Box64 path: " + box64.getAbsolutePath());
-        log("Box64 exists: " + box64.exists());
-        log("Box64 executable: " + box64.canExecute());
+        log("nativeLibraryDir: " + nativeLibDir);
+        log("Glibc loader: " + rt.loader().getAbsolutePath()
+                + " exists=" + rt.loader().exists()
+                + " size=" + (rt.loader().exists() ? rt.loader().length() : 0));
+        log("Box64: " + rt.box64().getAbsolutePath()
+                + " exists=" + rt.box64().exists()
+                + " size=" + (rt.box64().exists() ? rt.box64().length() : 0));
+        log("Glibc library path: " + rt.libraryPath());
 
-        if (box64.exists() && !box64.canExecute()) {
-            log("Box64 not executable, attempting chmod 755...");
-            try {
-                Process chmodProc = new ProcessBuilder("chmod", "755",
-                        box64.getAbsolutePath()).start();
-                int result = chmodProc.waitFor();
-                log("chmod 755 result: " + result);
-            } catch (IOException | InterruptedException e) {
-                log("chmod failed: " + e.getMessage());
-            }
-            log("Box64 executable after chmod: " + box64.canExecute());
+        if (!rt.isComplete()) {
+            String reason = "glibc runtime incomplete: " + rt.missingReason()
+                    + "\nThe APK must contain lib/arm64-v8a/" + GlibcRuntime.LOADER_FILE
+                    + " (CI copies it from the rootfs ld-linux) and lib/arm64-v8a/"
+                    + GlibcRuntime.BOX64_FILE + ".";
+            log(reason);
+            throw new IllegalStateException(reason);
         }
 
-        try {
-            Process ls = new ProcessBuilder("ls", "-l", box64.getAbsolutePath()).start();
-            BufferedReader lsReader = new BufferedReader(
-                    new InputStreamReader(ls.getInputStream()));
-            String lsLine;
-            while ((lsLine = lsReader.readLine()) != null) {
-                log("LS: " + lsLine);
-            }
-        } catch (IOException e) {
-            log("ls failed: " + e.getMessage());
+        // Self-test with the same command shape as the game launch: loader ->
+        // Box64 -> libc.so.6 from the rootfs. If this exits 0, the whole
+        // exec/loader problem class is gone.
+        List<String> cmd = rt.box64Command(null, "--version");
+        log("Runtime self-test: " + joinCommand(cmd));
+        int code = launchAndLog(cmd, rootfsDir,
+                envMapToArray(sanitizedEnvironment()), "box64 --version");
+        if (code != 0) {
+            throw new IllegalStateException("Box64 did not start (exit code " + code
+                    + "). The numbered log in Download/ has the loader and Box64 "
+                    + "output.");
         }
+        log("Runtime self-test passed: glibc loader + Box64 are working.");
+        return rt;
+    }
 
-        if (!box64.exists()) {
+    /** Environment for the loader/Box64: no Android LD_* values, valid HOME/TMPDIR. */
+    private Map<String, String> sanitizedEnvironment() {
+        Map<String, String> env = new LinkedHashMap<>(System.getenv());
+        GlibcRuntime.prepareEnvironment(env);
+        File tmpDir = ensureWorkingDir(new File(getFilesDir(), "tmp"));
+        if (tmpDir != null) {
+            env.put("TMPDIR", tmpDir.getAbsolutePath());
+        }
+        env.put("HOME", getFilesDir().getAbsolutePath());
+        return env;
+    }
+
+    private GlibcRuntime runtimeOrThrow() {
+        GlibcRuntime rt = runtime;
+        if (rt == null) {
             throw new IllegalStateException(
-                    "libbox64.so not found in nativeLibraryDir: " + nativeLibDir
-                            + "\nEnsure libbox64.so is packaged in src/main/jniLibs/arm64-v8a/");
+                    "glibc runtime is not prepared (prepareRuntime() must run first)");
         }
-        if (!box64.canExecute()) {
-            throw new IllegalStateException(
-                    "libbox64.so exists but is not executable after chmod: "
-                            + box64.getAbsolutePath());
-        }
-
-        // CI patches libbox64.so's PT_INTERP to /system/bin/linker64 so it runs
-        // from nativeLibraryDir. Report the interpreter that is really there: a
-        // leftover /data/data/com.winlator/... path fails with error=2 (ENOENT).
-        String interp = findElfInterpreter(box64);
-        log("Box64 PT_INTERP: " + (interp == null ? "<none>" : interp)
-                + " exists=" + (interp != null && new File(interp).exists()));
-        if (interp != null && interp.startsWith("/data/")) {
-            log("WARNING: libbox64.so still points at " + interp
-                    + ", which does not exist on this device. Rebuild the APK: CI "
-                    + "rewrites PT_INTERP to /system/bin/linker64.");
-        }
-
-        // JNI probe: let the Android linker map libbox64.so and report the error.
-        try {
-            String probe = nativeProbeBox64(box64.getAbsolutePath());
-            log("Box64 JNI probe: " + probe);
-        } catch (Throwable t) {
-            log("Box64 JNI probe failed: " + t.getMessage());
-        }
-        return box64;
+        return rt;
     }
 
     // ---------------------------------------------------------------------
@@ -2565,104 +2571,6 @@ public class MainActivity extends Activity {
             // best-effort diagnostics; ignore
         }
         saveLogsToDownload(false);
-    }
-
-    // ---------------------------------------------------------------------
-    // ELF diagnostics (error=2 when executing libbox64.so)
-    // ---------------------------------------------------------------------
-
-    /**
-     * Reads the PT_INTERP interpreter path from an ELF64 little-endian file
-     * (e.g. libbox64.so). Pure-Java implementation so it works on device where
-     * readelf/strings are not available. Returns null when the file is not a
-     * parseable ELF or has no PT_INTERP segment.
-     */
-    private String readElfInterpreter(File file) {
-        if (file == null || !file.exists() || file.length() < 64) return null;
-        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
-            byte[] eh = new byte[64];
-            raf.readFully(eh);
-            if ((eh[0] & 0xFF) != 0x7F || eh[1] != 'E' || eh[2] != 'L' || eh[3] != 'F') {
-                return null;
-            }
-            if ((eh[4] & 0xFF) != 2) return null; // ELFCLASS64 only
-            if ((eh[5] & 0xFF) != 1) return null; // ELFDATA2LSB only
-            ByteBuffer bb = ByteBuffer.wrap(eh).order(ByteOrder.LITTLE_ENDIAN);
-            long phoff = bb.getLong(32);
-            int phentsize = bb.getShort(54) & 0xFFFF;
-            int phnum = bb.getShort(56) & 0xFFFF;
-            for (int i = 0; i < phnum; i++) {
-                byte[] ph = new byte[phentsize];
-                raf.seek(phoff + (long) i * phentsize);
-                raf.readFully(ph);
-                ByteBuffer pb = ByteBuffer.wrap(ph).order(ByteOrder.LITTLE_ENDIAN);
-                int type = pb.getInt(0);
-                if (type != 3) continue; // PT_INTERP == 3
-                long off = pb.getLong(8);
-                long sz = pb.getLong(32);
-                if (off < 0 || sz <= 0 || off + sz > file.length()) continue;
-                raf.seek((int) off);
-                byte[] s = new byte[(int) sz];
-                raf.readFully(s);
-                return new String(s, StandardCharsets.US_ASCII).trim();
-            }
-        } catch (Exception ignored) {
-            // Best-effort diagnostics; fall through to null.
-        }
-        return null;
-    }
-
-    /**
-     * Fallback PT_INTERP lookup via an external readelf when that tool exists on
-     * the device (rare on stock Android, but harmless to try).
-     */
-    private String readElfInterpreterViaReadelf(File file) {
-        if (file == null || !file.exists()) return null;
-        Process p = null;
-        try {
-            p = new ProcessBuilder("/system/bin/readelf", "-l", file.getAbsolutePath())
-                    .redirectErrorStream(true).start();
-            String out = readAll(p.getInputStream());
-            p.waitFor();
-            String marker = "Requesting program interpreter:";
-            int idx = out.indexOf(marker);
-            if (idx >= 0) {
-                String rest = out.substring(idx + marker.length()).trim();
-                int end = rest.indexOf(']');
-                if (end > 0) return rest.substring(0, end).trim();
-            }
-        } catch (Exception ignored) {
-            // readelf not present; pure-Java parsing above is authoritative.
-        } finally {
-            if (p != null) {
-                try {
-                    p.destroy();
-                } catch (Throwable ignored) {
-                    // already exited
-                }
-            }
-        }
-        return null;
-    }
-
-    private static String readAll(InputStream in) {
-        StringBuilder sb = new StringBuilder();
-        try (BufferedReader r = new BufferedReader(
-                new InputStreamReader(in, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = r.readLine()) != null) {
-                sb.append(line).append("\n");
-            }
-        } catch (IOException ignored) {
-            // partial output is still useful
-        }
-        return sb.toString();
-    }
-
-    private String findElfInterpreter(File file) {
-        String interp = readElfInterpreter(file);
-        if (interp != null && !interp.isEmpty()) return interp;
-        return readElfInterpreterViaReadelf(file);
     }
 
     /**
@@ -2730,55 +2638,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    /**
-     * Logs ELF/library diagnostics after a failed ProcessBuilder.start()
-     * (e.g. error=2 / ENOENT from a missing PT_INTERP interpreter).
-     */
-    private void logLaunchFailureDiagnostics(File program, File guest, File cwd,
-                                             String[] env, IOException cause) {
-        File rootfsDir = new File(getFilesDir(), "rootfs");
-        log("--- launch failure diagnostics ---");
-        if (cause != null) {
-            log("IOException: " + cause.getMessage());
-        }
-        log("program: " + absPath(program)
-                + " exists=" + (program != null && program.exists())
-                + " executable=" + (program != null && program.canExecute())
-                + " size=" + (program != null && program.exists() ? program.length() : 0));
-        log("guest/binary: " + absPath(guest)
-                + " exists=" + (guest != null && guest.exists()));
-        log("cwd: " + absPath(cwd) + " exists=" + (cwd != null && cwd.exists()));
-        if (program != null && program.exists()) {
-            String interp = findElfInterpreter(program);
-            if (interp == null) {
-                log("ELF interpreter (PT_INTERP) of " + program.getName()
-                        + ": <unknown / not an ELF64 binary>");
-            } else {
-                log("ELF interpreter (PT_INTERP) of " + program.getName() + ": " + interp
-                        + " exists=" + new File(interp).exists());
-            }
-        }
-        log("/system/bin/linker64 exists=" + new File("/system/bin/linker64").exists()
-                + " (Android's linker; CI patches libbox64.so to use it)");
-        log("Note: app data is mounted noexec on Android, so binaries under "
-                + getFilesDir().getAbsolutePath() + " cannot be executed (error=13, "
-                + "Permission denied). libbox64.so must run from "
-                + safeNativeLibraryDir() + ".");
-        if (guest != null && guest.exists()) {
-            String guestInterp = findElfInterpreter(guest);
-            if (guestInterp != null) {
-                log("ELF interpreter (PT_INTERP) of " + guest.getName()
-                        + ": " + guestInterp);
-            }
-        }
-        List<String> libPaths = collectLibrarySearchPaths(rootfsDir, env);
-        log("Library search paths (LD_LIBRARY_PATH / BOX64_LD_LIBRARY_PATH): "
-                + joinPaths(libPaths));
-        log("applicationInfo.nativeLibraryDir=" + safeNativeLibraryDir());
-        log("rootfsDir=" + rootfsDir.getAbsolutePath() + " exists=" + rootfsDir.exists());
-        log("--- end launch failure diagnostics ---");
-    }
-
     // ---------------------------------------------------------------------
     // Process start + output capture
     // ---------------------------------------------------------------------
@@ -2803,61 +2662,19 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Retries a failed launch without any glibc interpreter. Android only allows
-     * executing binaries that the package installer placed in
-     * applicationInfo.nativeLibraryDir (for example libbox64.so). Files under
-     * /data/user/0/&lt;pkg&gt;/files/ are mounted noexec, so exec'ing the rootfs
-     * ld-linux-aarch64.so.1 fails with error=13 (Permission denied).
-     * Logs clear diagnostics and retries the command only when its program lives
-     * in nativeLibraryDir. Returns null otherwise.
-     */
-    private Process startProcessFromNativeLibraryDir(List<String> cmd, File cwd, String[] env)
-            throws IOException {
-        if (cmd == null || cmd.isEmpty()) return null;
-        File program = new File(cmd.get(0));
-        String nativeLibDir = safeNativeLibraryDir();
-        String path = program.getAbsolutePath();
-        log("Exec retry check: program=" + path + " nativeLibraryDir=" + nativeLibDir);
-        if ("<unavailable>".equals(nativeLibDir) || "null".equals(nativeLibDir)
-                || !path.startsWith(nativeLibDir + "/")) {
-            log("Not retrying with another interpreter: " + path + " is outside "
-                    + "nativeLibraryDir. Android mounts app data (filesDir, cacheDir) "
-                    + "noexec, so binaries there cannot be executed (error=13, "
-                    + "Permission denied). Only files installed in "
-                    + "nativeLibraryDir can be exec'd.");
-            return null;
-        }
-        log("Retrying exec from nativeLibraryDir: " + path);
-        return startProcess(cmd, cwd, env);
-    }
-
-    /**
-     * Starts a long-running child (e.g. the X server) without waiting for it to exit.
-     * On an IOException from start() (e.g. error=2 from a missing PT_INTERP
-     * interpreter), logs ELF/library diagnostics and retries through the dynamic
-     * linker, exactly like launchAndLog().
+     * Starts a long-running child (for example an X server) without waiting for
+     * it to exit. On failure, logs the reason and saves a numbered log.
      */
     private Process startDetached(List<String> cmd, File cwd, String[] env) throws IOException {
         ensureWorkingDir(cwd);
+        log("Starting detached: " + joinCommand(cmd));
         try {
             return startProcess(cmd, cwd, env);
         } catch (IOException e) {
             log("start() failed for [" + joinCommand(cmd) + "]: " + e.getMessage());
-            File program = cmd.isEmpty() ? null : new File(cmd.get(0));
-            File guest = cmd.size() > 1 ? new File(cmd.get(1)) : null;
-            logLaunchFailureDiagnostics(program, guest, cwd, env, e);
-            Process viaNativeLib = null;
-            try {
-                viaNativeLib = startProcessFromNativeLibraryDir(cmd, cwd, env);
-            } catch (IOException e2) {
-                log("nativeLibraryDir retry also failed: " + e2.getMessage());
-            }
-            if (viaNativeLib == null) {
-                flushLogsToLogsEra();
-                throw e;
-            }
-            log("nativeLibraryDir retry started for [" + joinCommand(cmd) + "].");
-            return viaNativeLib;
+            log(describeStartError(e));
+            flushLogsToLogsEra();
+            throw e;
         }
     }
 
@@ -2909,44 +2726,29 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Starts |cmd| in |cwd| with |env|, and on success prints the full stdout,
-     * stderr and exit code. If start() throws (e.g. error=2 or error=13), logs
-     * ELF/library diagnostics and retries from nativeLibraryDir. Saves a new
-     * numbered log file whenever the command exits non-zero or throws.
-     * Returns the exit code.
+     * Starts |cmd| in |cwd| with |env|, prints the full stdout, stderr and exit
+     * code, and saves a new numbered log file whenever the command exits
+     * non-zero or throws. Returns the exit code.
      */
     private int launchAndLog(List<String> cmd, File cwd, String[] env, String label)
             throws Exception {
         ensureWorkingDir(cwd);
+        log("Command: " + label);
+        log("  argv: " + joinCommand(cmd));
+        log("  cwd: " + absPath(cwd));
         Process p;
         try {
             p = startProcess(cmd, cwd, env);
         } catch (IOException e) {
             log("ProcessBuilder.start() failed for " + label + " [" + joinCommand(cmd)
                     + "]: " + e.getMessage());
-            log("  error=2 (No such file or directory) usually means the ELF PT_INTERP "
-                    + "interpreter is missing; error=13 (Permission denied) means the "
-                    + "binary is in a noexec directory (app files dir). Collecting "
-                    + "diagnostics and retrying from nativeLibraryDir...");
-            File program = cmd.isEmpty() ? null : new File(cmd.get(0));
-            File guest = cmd.size() > 1 ? new File(cmd.get(1)) : null;
-            logLaunchFailureDiagnostics(program, guest, cwd, env, e);
-            Process viaNativeLib = null;
-            try {
-                viaNativeLib = startProcessFromNativeLibraryDir(cmd, cwd, env);
-            } catch (IOException e2) {
-                log("nativeLibraryDir retry also failed: " + e2.getMessage());
-            }
-            if (viaNativeLib == null) {
-                flushLogsToLogsEra();
-                throw e;
-            }
-            p = viaNativeLib;
-            log("nativeLibraryDir retry started successfully for " + label + ".");
+            log(describeStartError(e));
+            flushLogsToLogsEra();
+            throw e;
         }
         int code;
         try {
-            code = executeAndLog(p, label + " [" + joinCommand(cmd) + "]");
+            code = executeAndLog(p, label);
         } catch (Throwable t) {
             log(label + " threw: " + t);
             flushLogsToLogsEra();
@@ -2960,6 +2762,28 @@ public class MainActivity extends Activity {
             flushLogsToLogsEra();
         }
         return code;
+    }
+
+    /** Explains an exec failure (ENOENT / EACCES / ENOEXEC) in plain words. */
+    private String describeStartError(IOException e) {
+        String message = e.getMessage() == null ? "" : e.getMessage();
+        String hint = "complete diagnostic output is in the numbered log in Download/";
+        if (message.contains("error=13") || message.contains("EACCES")) {
+            return "  error=13 (EACCES): Android blocked exec() of the program. Files "
+                    + "in app data cannot be exec'd by apps that target API 29+; only "
+                    + "nativeLibraryDir files can. The loader must be "
+                    + GlibcRuntime.LOADER_FILE + " in nativeLibraryDir. " + hint;
+        }
+        if (message.contains("error=2") || message.contains("ENOENT")) {
+            return "  error=2 (ENOENT): the program or its interpreter does not exist. "
+                    + "A glibc program must be started through the loader, never "
+                    + "directly. " + hint;
+        }
+        if (message.contains("error=8") || message.contains("ENOEXEC")) {
+            return "  error=8 (ENOEXEC): the kernel does not understand this ELF "
+                    + "(wrong architecture or corrupted loader). " + hint;
+        }
+        return "  exec failed before the program ran. " + hint;
     }
 
     private void runCommand(File box64, File binary, File cwd, String[] env) throws Exception {
@@ -2983,12 +2807,7 @@ public class MainActivity extends Activity {
         log("  box64=" + absPath(box64) + " exists=" + (box64 != null && box64.exists())
                 + " executable=" + (box64 != null && box64.canExecute()));
 
-        List<String> cmd = new ArrayList<>();
-        cmd.add(absPath(box64));
-        cmd.add(absPath(binary));
-        for (String arg : extraArgs) {
-            cmd.add(arg);
-        }
+        List<String> cmd = runtimeOrThrow().box64Command(binary, extraArgs);
         launchAndLog(cmd, workDir, env,
                 "box64 " + (binary != null ? binary.getName() : "<binary>"));
     }
@@ -3093,6 +2912,7 @@ public class MainActivity extends Activity {
         }
         File tmpDir = ensureWorkingDir(new File(getFilesDir(), "tmp"));
 
+        GlibcRuntime.prepareEnvironment(env);
         env.put("WINEPREFIX", prefix);
         env.put("WINEARCH", arch);
         env.put("WINEDEBUG", dbg);
@@ -3428,13 +3248,6 @@ public class MainActivity extends Activity {
     }
 
     private native void initializeEmulator(Object surface);
-
-    /**
-     * Asks the Android linker to map |path| and returns a short diagnostic
-     * string (file mode, dlopen result / dlerror). Implemented in
-     * src/main/cpp/main_activity_jni.cpp.
-     */
-    private native String nativeProbeBox64(String path);
 
     // ---------------------------------------------------------------------
     // Permission & ActivityResult handling (with launcher support)

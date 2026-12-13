@@ -36,6 +36,16 @@ android {
         }
     }
 
+    // libgraalera-glibc.so is the rootfs glibc loader (ld-linux-aarch64.so.1),
+    // packaged as a jniLib so Android lets the app exec() it from
+    // nativeLibraryDir. libbox64.so is the committed Box64 binary. Both must
+    // stay byte-identical: stripping or rewriting them breaks the runtime.
+    packagingOptions {
+        jniLibs {
+            keepDebugSymbols += ['**/libgraalera-glibc.so', '**/libbox64.so']
+        }
+    }
+
     buildTypes {
         debug {
             // Keep large runtime archives uncompressed for immediate extraction.
